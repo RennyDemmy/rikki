@@ -12,7 +12,10 @@ set -euo pipefail
 OUT_DIR="./rikki-init"
 DO_BUILD="1"
 DO_INSTALL="0"
-BUILD_TARGET="x86_64-unknown-linux-musl"
+DO_REFRESH="0"
+BUILD_TARGET="native"
+GITHUB_REPO="RennyDemmy/rikki"
+GITHUB_BRANCH="main"
 
 usage() {
   cat <<'USAGE'
@@ -23,7 +26,10 @@ Options:
   --build             Compile release binaries with Cargo after extracting
   --no-build          Only write the Rust source files and unit configs
   --install           Install /sbin/rikki, /usr/local/bin/rikkictl, and /etc/rikki/services (requires root)
-  --target <triple>   Rust target triple (default: x86_64-unknown-linux-musl; use "native" for host target)
+  --target <triple>   Rust target triple (default: native; use "native" for host target)
+  --refresh           Update install-rikki.sh directly from GitHub (pure curl/wget, no Python)
+  --repo <owner/repo> GitHub repo for --refresh (default: RennyDemmy/rikki)
+  --branch <branch>   Git branch for --refresh (default: main)
   -h, --help          Show this help message
 USAGE
 }
@@ -50,6 +56,18 @@ while [[ $# -gt 0 ]]; do
       BUILD_TARGET="$2"
       shift 2
       ;;
+    --refresh)
+      DO_REFRESH="1"
+      shift
+      ;;
+    --repo)
+      GITHUB_REPO="$2"
+      shift 2
+      ;;
+    --branch)
+      GITHUB_BRANCH="$2"
+      shift 2
+      ;;
     -h|--help)
       usage
       exit 0
@@ -61,6 +79,31 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ "$DO_REFRESH" == "1" ]]; then
+  RAW_URL="https://raw.githubusercontent.com/${GITHUB_REPO}/${GITHUB_BRANCH}/install-rikki.sh"
+  TARGET_SCRIPT="${BASH_SOURCE[0]:-./install-rikki.sh}"
+  TMP_SCRIPT="$(mktemp)"
+  echo "[rikki] Refreshing ${TARGET_SCRIPT} from ${RAW_URL} ..."
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL "$RAW_URL" -o "$TMP_SCRIPT"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -qO "$TMP_SCRIPT" "$RAW_URL"
+  else
+    echo "[rikki] error: curl or wget is required for --refresh." >&2
+    rm -f "$TMP_SCRIPT"
+    exit 1
+  fi
+  if ! bash -n "$TMP_SCRIPT"; then
+    echo "[rikki] error: downloaded script failed bash syntax check; aborting overwrite." >&2
+    rm -f "$TMP_SCRIPT"
+    exit 1
+  fi
+  chmod +x "$TMP_SCRIPT"
+  mv "$TMP_SCRIPT" "$TARGET_SCRIPT"
+  echo "[rikki] Refreshed ${TARGET_SCRIPT} successfully."
+  exit 0
+fi
 
 echo "[rikki] Writing Rust PID 1 workspace into $OUT_DIR..."
 mkdir -p "$OUT_DIR/src/bin"
@@ -86,7 +129,8 @@ path = "src/bin/rikkictl.rs"
 argon2 = "0.5"
 base64 = "0.22"
 chacha20poly1305 = { version = "0.10", features = ["std"] }
-nix = { version = "0.29", features = ["fs", "mount", "process", "signal", "socket", "poll", "ioctl"] }
+libc = "0.2"
+nix = { version = "0.29", features = ["fs", "mount", "process", "reboot", "signal", "socket", "poll", "ioctl"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -301,7 +345,7 @@ fn main() {
         // 6. Graceful shutdown sequence
         if let Some(mode) = shutdown_requested {
             supervisor.stop_all_gracefully(Duration::from_secs(5));
-            drop(vault_key); // Zeroizes key material from memory before halt
+            vault_key = None; // Zeroizes key material from memory before halt
             if is_pid1 {
                 nix::unistd::sync();
                 let _ = reboot(mode);
@@ -1035,7 +1079,7 @@ use std::os::unix::io::AsRawFd;
 use std::time::{Duration, Instant};
 
 /// Linux FBIOGET_VSCREENINFO ioctl request code
-const FBIOGET_VSCREENINFO: nix::sys::ioctl::ioctl_num_type = 0x4600;
+const FBIOGET_VSCREENINFO: u64 = 0x4600;
 
 /// Dark grey display palette matching the Rikki graphical theme
 const BG_DARK_GREY: u32 = 0x0018_1A1F;
@@ -1095,7 +1139,7 @@ impl FramebufferGui {
 
     fn detect_resolution(fd: i32) -> DisplayResolution {
         let mut info = FbVarScreenInfo::default();
-        let ok = unsafe { nix::libc::ioctl(fd, FBIOGET_VSCREENINFO as _, &mut info) == 0 };
+        let ok = unsafe { libc::ioctl(fd, FBIOGET_VSCREENINFO as _, &mut info) == 0 };
         if ok && info.xres >= 640 && info.yres >= 480 {
             return DisplayResolution {
                 width: info.xres,
