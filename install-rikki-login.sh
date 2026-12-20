@@ -65,6 +65,10 @@ while [[ $# -gt 0 ]]; do
       BUILD_TARGET="$2"
       shift 2
       ;;
+    --uefi)
+      BUILD_TARGET="x86_64-unknown-uefi"
+      shift
+      ;;
     --refresh)
       DO_REFRESH="1"
       shift
@@ -160,6 +164,7 @@ pub const BG_DARK_GREY: u32 = 0x0018_1A1F;
 pub const CARD_GREY: u32 = 0x0022_262E;
 pub const CARD_HOVER: u32 = 0x002B_303B;
 pub const BORDER_GREY: u32 = 0x0033_3946;
+#[allow(dead_code)]
 pub const BAR_TRACK: u32 = 0x002B_303B;
 pub const ACCENT_COPPER: u32 = 0x00D9_6B27;
 pub const ACCENT_COPPER_HOVER: u32 = 0x00E6_7D3B;
@@ -167,7 +172,9 @@ pub const TEXT_LIGHT: u32 = 0x00E6_EDF3;
 pub const TEXT_MUTED: u32 = 0x008B_98AB;
 pub const CURSOR_FILL: u32 = 0x00FF_FFFF;
 pub const CURSOR_OUTLINE: u32 = 0x000B_0F15;
+#[allow(dead_code)]
 pub const STATUS_OK: u32 = 0x0034_D399;
+#[allow(dead_code)]
 pub const STATUS_ERR: u32 = 0x00F8_7171;
 
 #[repr(C)]
@@ -604,6 +611,7 @@ impl MouseInput {
         }
     }
 
+    #[allow(dead_code)]
     pub fn raw_fd(&self) -> Option<i32> {
         self.file.as_ref().map(|f| f.as_raw_fd())
     }
@@ -676,11 +684,13 @@ impl MouseInput {
 }
 
 /// RAII guard that enables non-canonical no-echo raw TTY mode and restores it on exit.
+#[allow(dead_code)]
 pub struct RawTermGuard {
     fd: i32,
     original: Option<libc::termios>,
 }
 
+#[allow(dead_code)]
 impl RawTermGuard {
     pub fn enter(fd: i32) -> Self {
         unsafe {

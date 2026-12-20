@@ -65,6 +65,10 @@ while [[ $# -gt 0 ]]; do
       BUILD_TARGET="$2"
       shift 2
       ;;
+    --uefi)
+      BUILD_TARGET="x86_64-unknown-uefi"
+      shift
+      ;;
     --refresh)
       DO_REFRESH="1"
       shift
@@ -484,7 +488,7 @@ fn main() {
         // 7. Graceful shutdown sequence
         if let Some(mode) = shutdown_requested {
             supervisor.stop_all_gracefully(Duration::from_secs(5));
-            vault_key = None; // Zeroizes key material from memory before halt
+            drop(vault_key); // Zeroizes key material from memory before halt
             if is_pid1 {
                 nix::unistd::sync();
                 let _ = reboot(mode);
@@ -2250,6 +2254,7 @@ impl MouseInput {
         }
     }
 
+    #[allow(dead_code)]
     pub fn raw_fd(&self) -> Option<i32> {
         self.file.as_ref().map(|f| f.as_raw_fd())
     }
@@ -2322,11 +2327,13 @@ impl MouseInput {
 }
 
 /// RAII guard that enables non-canonical no-echo raw TTY mode and restores it on exit.
+#[allow(dead_code)]
 pub struct RawTermGuard {
     fd: i32,
     original: Option<libc::termios>,
 }
 
+#[allow(dead_code)]
 impl RawTermGuard {
     pub fn enter(fd: i32) -> Self {
         unsafe {
