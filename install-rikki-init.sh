@@ -211,6 +211,7 @@ fn mount_early_filesystems() {
         ("proc", "/proc", "proc", MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC | MsFlags::MS_NODEV, None),
         ("sysfs", "/sys", "sysfs", MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC | MsFlags::MS_NODEV, None),
         ("devtmpfs", "/dev", "devtmpfs", MsFlags::MS_NOSUID | MsFlags::MS_STRICTATIME, Some("mode=0755")),
+        ("devpts", "/dev/pts", "devpts", MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC, Some("gid=5,mode=620")),
         ("tmpfs", "/run", "tmpfs", MsFlags::MS_NOSUID | MsFlags::MS_NODEV, Some("mode=0755,size=64m")),
         ("cgroup2", "/sys/fs/cgroup", "cgroup2", MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC | MsFlags::MS_NODEV, None),
     ];
@@ -362,19 +363,31 @@ fn main() {
     let mut monitor = bind_monitor_server(is_pid1);
     let sigfd = setup_signal_fd().expect("failed to initialize signalfd");
 
+    let splash_timeout_secs = std::env::var("RIKKI_BOOT_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(8)
+        .clamp(2, 60);
+    let splash_timeout = Duration::from_secs(splash_timeout_secs);
+    let splash_start = Instant::now();
+
     if let Some(fb) = gui.as_mut() {
-        let _ = fb.render_boot_splash(0.08, "Launching parallel Wave 0 services...", &[]);
+        let _ = fb.render_boot_splash(0.08, "Launching parallel Wave 0 services...", &[], true);
     }
 
     // Wave 0: Spawn all root services in parallel immediately
-    let initial_ready = graph.ready_to_start(&supervisor.completed_set());
+    let initial_ready = graph.ready_to_start(&supervisor.dag_satisfied_set());
     for name in initial_ready {
-        supervisor.start_service(&name, vault_key.as_ref());
+        if supervisor.state_of(&name) == Some(ServiceState::Pending) {
+            supervisor.start_service(&name, vault_key.as_ref());
+        }
     }
 
     let mut login_launched = false;
     let mut shutdown_requested: Option<RebootMode> = None;
     let mut last_sample = Instant::now();
+    let mut last_splash_draw = Instant::now();
+    let mut last_splash_key = String::new();
 
     loop {
         // 1. Drain kernel signals (SIGCHLD reaping, SIGTERM/SIGINT shutdown)
@@ -415,39 +428,70 @@ fn main() {
 
         // 3. Advance parallel boot DAG waves & update graphical loading bar
         supervisor.poll_readiness_pipes();
-        let completed = supervisor.completed_set();
-        for next_service in graph.ready_to_start(&completed) {
+        let satisfied = supervisor.dag_satisfied_set();
+        for next_service in graph.ready_to_start(&satisfied) {
             if supervisor.state_of(&next_service) == Some(ServiceState::Pending) {
                 supervisor.start_service(&next_service, vault_key.as_ref());
             }
         }
 
         if !login_launched {
-            let total_units = supervisor.bootable_count();
-            let done_units = completed.len();
-            let progress = if total_units == 0 {
+            let (settled, total_units, ok_units, failed_units, skipped_units) =
+                supervisor.boot_summary();
+            let timed_out = splash_start.elapsed() >= splash_timeout;
+            let all_settled = total_units == 0 || settled >= total_units;
+            let progress = if all_settled || timed_out {
                 1.0
             } else {
-                (done_units as f32 / total_units as f32).clamp(0.08, 1.0)
+                (settled as f32 / total_units as f32).clamp(0.08, 0.98)
             };
-            let label = format!("Started {done_units}/{total_units} services");
-            let mut status_lines: Vec<String> = supervisor
-                .services
-                .iter()
-                .map(|(n, s)| format!("{}: {:?}", n, s.state))
-                .collect();
-            status_lines.sort();
+
+            let label = if total_units == 0 {
+                "No services configured - launching login".to_string()
+            } else if timed_out && !all_settled {
+                format!(
+                    "Continuing ({settled}/{total_units} settled, {ok_units} ok, {failed_units} fail, {skipped_units} skip)"
+                )
+            } else if failed_units > 0 || skipped_units > 0 {
+                format!(
+                    "Services {settled}/{total_units} ({ok_units} ok, {failed_units} fail, {skipped_units} skip)"
+                )
+            } else {
+                format!("Started {settled}/{total_units} services")
+            };
 
             let mut skip_requested = false;
+            let splash_key = format!("{settled}:{total_units}:{ok_units}:{failed_units}:{skipped_units}");
+            let force_redraw = splash_key != last_splash_key || all_settled || timed_out;
+
             if let Some(fb) = gui.as_mut() {
-                match fb.render_boot_splash(progress, &label, &status_lines) {
-                    SplashAction::SkipToLogin => skip_requested = true,
-                    SplashAction::PowerOff => shutdown_requested = Some(RebootMode::RB_POWER_OFF),
-                    SplashAction::None => {}
+                if force_redraw || last_splash_draw.elapsed() >= Duration::from_millis(33) {
+                    let mut status_lines: Vec<String> = supervisor
+                        .services
+                        .iter()
+                        .map(|(n, s)| format!("{}: {:?}", n, s.state))
+                        .collect();
+                    status_lines.sort();
+
+                    match fb.render_boot_splash(progress, &label, &status_lines, force_redraw) {
+                        SplashAction::SkipToLogin => skip_requested = true,
+                        SplashAction::PowerOff => shutdown_requested = Some(RebootMode::RB_POWER_OFF),
+                        SplashAction::None => {}
+                    }
+                    last_splash_draw = Instant::now();
+                    last_splash_key = splash_key;
                 }
             }
 
-            if skip_requested || total_units == 0 || done_units >= total_units {
+            if skip_requested || all_settled || timed_out {
+                if timed_out && !all_settled {
+                    eprintln!(
+                        "[rikki] boot splash deadline reached ({settled}/{total_units} settled); continuing to login while services finish in background"
+                    );
+                }
+                if gui.is_some() && !skip_requested {
+                    std::thread::sleep(Duration::from_millis(180));
+                }
                 login_launched = true;
                 // Release /dev/fb0 before spawning standalone graphical rikki-login
                 let external_login = {
@@ -546,6 +590,8 @@ pub struct ServiceUnit {
     pub cpu_quota_pct: Option<u32>,
     #[serde(default)]
     pub notify_ready: bool,
+    #[serde(default)]
+    pub oneshot: bool,
     #[serde(skip)]
     pub source_path: PathBuf,
     #[serde(skip)]
@@ -569,6 +615,7 @@ fn locked_placeholder(stem: String, path: PathBuf) -> ServiceUnit {
         memory_max_mb: None,
         cpu_quota_pct: None,
         notify_ready: false,
+        oneshot: false,
         source_path: path,
         locked: true,
     }
@@ -716,7 +763,7 @@ impl BootGraph {
             }
         }
 
-        if topo_order.len() != units.len() {
+        if topo_order.len() != deps.len() {
             return Err("circular dependency detected in service configuration".into());
         }
 
@@ -969,6 +1016,7 @@ cat <<'RIKKI_FILE_EOF_6' > "$OUT_DIR/src/supervisor.rs"
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -986,6 +1034,8 @@ pub enum ServiceState {
     Locked,
     Starting,
     Running,
+    Finished,
+    Skipped,
     Failed,
     Stopped,
 }
@@ -993,6 +1043,7 @@ pub enum ServiceState {
 pub struct ManagedService {
     pub unit: ServiceUnit,
     pub state: ServiceState,
+    pub boot_settled: bool,
     pub pid: Option<Pid>,
     pub restarts: u32,
     pub boot_start_ms: Option<u64>,
@@ -1026,7 +1077,8 @@ impl Supervisor {
 
         let mut services = HashMap::new();
         for unit in units {
-            let initial = if unit.locked {
+            let locked = unit.locked;
+            let initial = if locked {
                 ServiceState::Locked
             } else {
                 ServiceState::Pending
@@ -1036,6 +1088,7 @@ impl Supervisor {
                 ManagedService {
                     unit,
                     state: initial,
+                    boot_settled: locked,
                     pid: None,
                     restarts: 0,
                     boot_start_ms: None,
@@ -1055,19 +1108,40 @@ impl Supervisor {
         }
     }
 
-    pub fn completed_set(&self) -> HashSet<String> {
+    /// Returns all units that have settled their initial boot wave (Running, Finished,
+    /// Stopped, Failed, Skipped, or Locked) so downstream DAG waves never deadlock.
+    pub fn dag_satisfied_set(&self) -> HashSet<String> {
         self.services
             .iter()
-            .filter(|(_, s)| s.state == ServiceState::Running)
+            .filter(|(_, s)| s.boot_settled)
             .map(|(k, _)| k.clone())
             .collect()
     }
 
-    pub fn bootable_count(&self) -> usize {
-        self.services
-            .values()
-            .filter(|s| s.state != ServiceState::Locked)
-            .count()
+    /// Returns (settled, total_bootable, ok_count, failed_count, skipped_count) for the boot splash.
+    pub fn boot_summary(&self) -> (usize, usize, usize, usize, usize) {
+        let mut total = 0usize;
+        let mut settled = 0usize;
+        let mut ok = 0usize;
+        let mut failed = 0usize;
+        let mut skipped = 0usize;
+
+        for s in self.services.values() {
+            if s.state == ServiceState::Locked {
+                continue;
+            }
+            total += 1;
+            if s.boot_settled {
+                settled += 1;
+            }
+            match s.state {
+                ServiceState::Running | ServiceState::Finished | ServiceState::Stopped => ok += 1,
+                ServiceState::Failed => failed += 1,
+                ServiceState::Skipped => skipped += 1,
+                _ => {}
+            }
+        }
+        (settled, total, ok, failed, skipped)
     }
 
     pub fn snapshot_units(&self) -> Vec<ServiceUnit> {
@@ -1076,6 +1150,47 @@ impl Supervisor {
 
     pub fn state_of(&self, name: &str) -> Option<ServiceState> {
         self.services.get(name).map(|s| s.state)
+    }
+
+    fn resolve_executable(exec: &str) -> Option<String> {
+        if exec.is_empty() {
+            return None;
+        }
+        if Path::new(exec).exists() {
+            return Some(exec.to_string());
+        }
+
+        // Common Linux distro fallback paths for core system daemons
+        let fallbacks: &[&str] = match exec {
+            "/sbin/udevd" | "/usr/sbin/udevd" => &[
+                "/usr/lib/systemd/systemd-udevd",
+                "/lib/systemd/systemd-udevd",
+                "/sbin/eudevd",
+                "/usr/sbin/udevd",
+                "/sbin/udevd",
+            ],
+            "/usr/sbin/sshd" => &["/usr/sbin/sshd", "/usr/bin/sshd", "/sbin/sshd"],
+            "/usr/bin/rikki-tmpfiles" => &["/usr/bin/systemd-tmpfiles", "/bin/systemd-tmpfiles"],
+            _ => &[],
+        };
+
+        for candidate in fallbacks {
+            if Path::new(candidate).exists() {
+                return Some((*candidate).to_string());
+            }
+        }
+
+        // If a bare command name was specified, probe standard PATH directories
+        if !exec.contains('/') {
+            for dir in ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"] {
+                let candidate = format!("{dir}/{exec}");
+                if Path::new(&candidate).exists() {
+                    return Some(candidate);
+                }
+            }
+        }
+
+        None
     }
 
     fn apply_cgroup_limits(unit: &ServiceUnit, pid: u32) {
@@ -1115,20 +1230,27 @@ impl Supervisor {
         };
         if svc.unit.locked {
             svc.state = ServiceState::Locked;
-            return;
-        }
-        if svc.unit.exec.is_empty() {
-            svc.state = ServiceState::Failed;
-            svc.logs.push_back("empty exec path".into());
+            svc.boot_settled = true;
             return;
         }
 
         let now_ms = self.boot_origin.elapsed().as_millis() as u64;
+        let Some(resolved_exec) = Self::resolve_executable(&svc.unit.exec) else {
+            svc.state = ServiceState::Skipped;
+            svc.boot_settled = true;
+            svc.boot_ready_ms = Some(now_ms);
+            svc.logs.push_back(format!(
+                "[+{now_ms}ms] skipped: binary not installed ({})",
+                svc.unit.exec
+            ));
+            return;
+        };
+
         svc.boot_start_ms = Some(now_ms);
         svc.started_at = Some(Instant::now());
         svc.state = ServiceState::Starting;
 
-        let mut cmd = Command::new(&svc.unit.exec);
+        let mut cmd = Command::new(&resolved_exec);
         cmd.args(&svc.unit.args)
             .envs(&svc.unit.env)
             .env("NOTIFY_SOCKET", &notify_sock)
@@ -1151,20 +1273,22 @@ impl Supervisor {
                 let pid = Pid::from_raw(raw_pid as i32);
                 Self::apply_cgroup_limits(&svc.unit, raw_pid);
                 svc.pid = Some(pid);
-                if svc.unit.notify_ready {
+                if svc.unit.notify_ready && !svc.unit.oneshot {
                     svc.state = ServiceState::Starting;
                 } else {
                     svc.state = ServiceState::Running;
+                    svc.boot_settled = true;
                     svc.boot_ready_ms = Some(self.boot_origin.elapsed().as_millis() as u64);
                 }
                 svc.logs.push_back(format!(
-                    "[+{now_ms}ms] spawned pid={raw_pid} exec={}",
-                    svc.unit.exec
+                    "[+{now_ms}ms] spawned pid={raw_pid} exec={resolved_exec}"
                 ));
                 self.pid_index.insert(pid, name.to_string());
             }
             Err(err) => {
                 svc.state = ServiceState::Failed;
+                svc.boot_settled = true;
+                svc.boot_ready_ms = Some(now_ms);
                 svc.logs.push_back(format!("[+{now_ms}ms] spawn error: {err}"));
             }
         }
@@ -1176,8 +1300,9 @@ impl Supervisor {
         for svc in self.services.values_mut() {
             if svc.state == ServiceState::Starting && svc.unit.notify_ready {
                 if let Some(started) = svc.started_at {
-                    if started.elapsed() >= Duration::from_secs(3) {
+                    if started.elapsed() >= Duration::from_secs(2) {
                         svc.state = ServiceState::Running;
+                        svc.boot_settled = true;
                         svc.boot_ready_ms = Some(now_ms);
                         svc.logs.push_back("readiness timeout fallback: marked running".into());
                     }
@@ -1199,6 +1324,7 @@ impl Supervisor {
         if let Some(name) = target_name {
             if let Some(svc) = self.services.get_mut(&name) {
                 svc.state = ServiceState::Running;
+                svc.boot_settled = true;
                 svc.boot_ready_ms = Some(self.boot_origin.elapsed().as_millis() as u64);
                 svc.logs.push_back(format!("sd_notify READY=1 received (pid={pid})"));
             }
@@ -1232,6 +1358,7 @@ impl Supervisor {
                         decrypted_unit.source_path = svc.unit.source_path.clone();
                         svc.unit = decrypted_unit;
                         svc.state = ServiceState::Pending;
+                        svc.boot_settled = false;
                         svc.logs.push_back("vault envelope unsealed in RAM".into());
                         unlocked_count += 1;
                         last_key = Some(key);
@@ -1256,16 +1383,24 @@ impl Supervisor {
         if let Some(svc) = self.services.get_mut(&name) {
             svc.pid = None;
             let clean = code == Some(0);
-            svc.state = if clean { ServiceState::Stopped } else { ServiceState::Failed };
+            svc.boot_settled = true;
+            if svc.boot_ready_ms.is_none() {
+                svc.boot_ready_ms = Some(self.boot_origin.elapsed().as_millis() as u64);
+            }
+            svc.state = if clean {
+                ServiceState::Finished
+            } else {
+                ServiceState::Failed
+            };
             svc.logs.push_back(format!("process exited code={code:?} signal={signal:?}"));
 
             let should_restart = match svc.unit.restart {
-                RestartPolicy::Always => true,
+                RestartPolicy::Always => !svc.unit.oneshot && !clean,
                 RestartPolicy::OnFailure => !clean,
                 RestartPolicy::Never => false,
             };
 
-            if should_restart {
+            if should_restart && svc.restarts < 5 {
                 svc.restarts += 1;
                 let backoff =
                     (svc.unit.restart_delay_ms * 2u64.pow(svc.restarts.min(5))).min(15_000);
@@ -1302,6 +1437,7 @@ impl Supervisor {
                 }
             }
             svc.state = ServiceState::Stopped;
+            svc.boot_settled = true;
         }
     }
 
@@ -1332,6 +1468,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -1399,6 +1536,7 @@ impl MonitorServer {
         let mut graph_dirty = false;
 
         while let Ok((mut stream, _)) = self.listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
             let mut line = String::new();
             let read_ok = {
                 let mut reader = BufReader::new(&stream);
@@ -2015,12 +2153,13 @@ impl FramebufferGui {
         choices[selected]
     }
 
-    /// Stage 2: Dark Grey Graphical Boot Splash with Live Progress Bar & Mouse Controls
+    /// Stage 2: Dark Grey Graphical Boot Splash with Live Progress Bar, Mouse & Keyboard Controls
     pub fn render_boot_splash(
         &mut self,
         progress: f32,
         status_label: &str,
         service_lines: &[String],
+        force_redraw: bool,
     ) -> SplashAction {
         let mf = self.mouse.poll();
         let clamped = progress.clamp(0.0, 1.0);
@@ -2039,14 +2178,45 @@ impl FramebufferGui {
         let btn_power = (bx.saturating_add(bar_w.saturating_sub(108)), btn_y, 108u32, 32u32);
 
         let mut action = SplashAction::None;
+        let mut toggled_details = false;
         if mf.left_clicked {
             if Self::hit(btn_details.0, btn_details.1, btn_details.2, btn_details.3, mf.x, mf.y) {
                 self.show_details = !self.show_details;
+                toggled_details = true;
             } else if Self::hit(btn_login.0, btn_login.1, btn_login.2, btn_login.3, mf.x, mf.y) {
                 action = SplashAction::SkipToLogin;
             } else if Self::hit(btn_power.0, btn_power.1, btn_power.2, btn_power.3, mf.x, mf.y) {
                 action = SplashAction::PowerOff;
             }
+        }
+
+        // Non-blocking keyboard shortcuts (Enter/Space/Esc = skip to login, D = toggle details)
+        let stdin_fd = std::io::stdin().as_raw_fd();
+        if unsafe { libc::isatty(stdin_fd) == 1 } {
+            let mut pfd = libc::pollfd {
+                fd: stdin_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            if unsafe { libc::poll(&mut pfd, 1, 0) } > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                let mut buf = [0u8; 8];
+                if let Ok(n) = std::io::stdin().read(&mut buf) {
+                    for &b in &buf[..n] {
+                        match b {
+                            0x0A | 0x0D | 0x1B | 0x20 => action = SplashAction::SkipToLogin,
+                            b'd' | b'D' => {
+                                self.show_details = !self.show_details;
+                                toggled_details = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        if !force_redraw && !mf.moved && !mf.left_clicked && !toggled_details {
+            return action;
         }
 
         self.clear(BG_DARK_GREY);
@@ -2088,7 +2258,7 @@ impl FramebufferGui {
             self.draw_text(x + 12, y + 11, label, 1, TEXT_LIGHT);
         }
 
-        // Expandable live parallel service list when user clicks SHOW DETAILS
+        // Expandable live parallel service list when user clicks SHOW DETAILS or presses D
         if self.show_details {
             let panel_y = btn_y.saturating_add(48);
             let panel_h = 152u32.min(self.res.height.saturating_sub(panel_y + 24));
@@ -2369,7 +2539,7 @@ impl Drop for RawTermGuard {
 RIKKI_FILE_EOF_9
 
 cat <<'RIKKI_FILE_EOF_10' > "$OUT_DIR/src/systemd_compat.rs"
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::net::UnixDatagram;
 use std::path::Path;
@@ -2447,23 +2617,57 @@ impl SdNotifyServer {
     }
 }
 
-/// Loads legacy systemd .service files from /etc/systemd/system and translates them
-/// into native Rikki ServiceUnit definitions on the fly.
+/// Loads legacy systemd .service files from /etc/systemd/system (and multi-user.target.wants)
+/// and translates them into native Rikki ServiceUnit definitions on the fly.
 pub fn load_systemd_service_dir(dir: &Path) -> Vec<ServiceUnit> {
     let mut out = Vec::new();
-    let Ok(entries) = fs::read_dir(dir) else {
-        return out;
-    };
+    let mut seen = HashSet::new();
+    let has_rikki_login =
+        Path::new("/sbin/rikki-login").exists() || Path::new("/usr/local/bin/rikki-login").exists();
 
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if !name.ends_with(".service") {
+    let scan_dirs = [dir.to_path_buf(), dir.join("multi-user.target.wants")];
+
+    for scan_dir in scan_dirs {
+        let Ok(entries) = fs::read_dir(&scan_dir) else {
             continue;
-        }
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Some(unit) = parse_systemd_service(name.trim_end_matches(".service"), &raw, &path) {
-                out.push(unit);
+        };
+
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !name.ends_with(".service") || name.contains("@.") {
+                continue;
+            }
+            // Skip masked systemd units (symlinks to /dev/null)
+            if let Ok(target) = fs::read_link(&path) {
+                if target == Path::new("/dev/null") {
+                    continue;
+                }
+            }
+            // Skip non-regular files (sockets/FIFOs/devices)
+            if !fs::metadata(&path).map(|m| m.is_file()).unwrap_or(false) {
+                continue;
+            }
+
+            let stem = name.trim_end_matches(".service");
+            if !seen.insert(stem.to_string()) {
+                continue;
+            }
+
+            // Avoid display-manager conflicts over /dev/fb0 when rikki-login is installed
+            if has_rikki_login
+                && matches!(
+                    stem,
+                    "display-manager" | "gdm" | "gdm3" | "sddm" | "lightdm" | "lxdm" | "ly"
+                )
+            {
+                continue;
+            }
+
+            if let Ok(raw) = fs::read_to_string(&path) {
+                if let Some(unit) = parse_systemd_service(stem, &raw, &path) {
+                    out.push(unit);
+                }
             }
         }
     }
@@ -2478,9 +2682,11 @@ pub fn parse_systemd_service(name: &str, raw: &str, path: &Path) -> Option<Servi
     let mut after = Vec::new();
     let mut env = HashMap::new();
     let mut restart = RestartPolicy::OnFailure;
+    let mut restart_explicit = false;
     let mut memory_max_mb = None;
     let mut cpu_quota_pct = None;
     let mut notify_ready = false;
+    let mut oneshot = false;
 
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -2507,17 +2713,37 @@ pub fn parse_systemd_service(name: &str, raw: &str, path: &Path) -> Option<Servi
                 }
             }
             ("Service", "ExecStart") => {
-                let cleaned = val.trim_start_matches(['-', '@', '+', '!']);
+                let cleaned = val.trim_start_matches(['-', '@', '+', '!', ':']);
                 let mut parts = cleaned.split_whitespace();
                 if let Some(bin) = parts.next() {
-                    exec = bin.to_string();
-                    args = parts.map(|s| s.to_string()).collect();
+                    exec = bin.trim_matches('"').to_string();
+                    args = parts.map(|s| s.trim_matches('"').to_string()).collect();
+                } else {
+                    exec.clear();
+                    args.clear();
                 }
             }
             ("Service", "Type") => {
-                notify_ready = val == "notify";
+                match val {
+                    "notify" | "notify-reload" => {
+                        notify_ready = true;
+                        oneshot = false;
+                    }
+                    "oneshot" => {
+                        oneshot = true;
+                        notify_ready = false;
+                        if !restart_explicit {
+                            restart = RestartPolicy::Never;
+                        }
+                    }
+                    _ => {
+                        notify_ready = false;
+                        oneshot = false;
+                    }
+                }
             }
             ("Service", "Restart") => {
+                restart_explicit = true;
                 restart = match val {
                     "always" => RestartPolicy::Always,
                     "no" => RestartPolicy::Never,
@@ -2562,6 +2788,7 @@ pub fn parse_systemd_service(name: &str, raw: &str, path: &Path) -> Option<Servi
         memory_max_mb,
         cpu_quota_pct,
         notify_ready,
+        oneshot,
         source_path: path.to_path_buf(),
         locked: false,
     })
