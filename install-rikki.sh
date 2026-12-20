@@ -37,6 +37,10 @@ USAGE
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --dir)
+      if [[ $# -lt 2 ]]; then
+        echo "[rikki] error: --dir requires a path argument." >&2
+        exit 1
+      fi
       OUT_DIR="$2"
       shift 2
       ;;
@@ -53,6 +57,10 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --target)
+      if [[ $# -lt 2 ]]; then
+        echo "[rikki] error: --target requires a Rust target triple or 'native'." >&2
+        exit 1
+      fi
       BUILD_TARGET="$2"
       shift 2
       ;;
@@ -61,10 +69,18 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --repo)
+      if [[ $# -lt 2 ]]; then
+        echo "[rikki] error: --repo requires <owner/repo>." >&2
+        exit 1
+      fi
       GITHUB_REPO="$2"
       shift 2
       ;;
     --branch)
+      if [[ $# -lt 2 ]]; then
+        echo "[rikki] error: --branch requires a branch name." >&2
+        exit 1
+      fi
       GITHUB_BRANCH="$2"
       shift 2
       ;;
@@ -112,7 +128,7 @@ mkdir -p "$OUT_DIR/etc/rikki/services"
 cat <<'RIKKI_FILE_EOF_1' > "$OUT_DIR/Cargo.toml"
 [package]
 name = "rikki-init"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 description = "All-in-one Linux PID 1 init system in Rust with fast parallel boot, simple TOML configs, AEAD encryption, real-time monitoring, dark grey graphical boot/login manager, and systemd service compatibility."
 license = "MIT OR Apache-2.0"
@@ -126,14 +142,17 @@ name = "rikkictl"
 path = "src/bin/rikkictl.rs"
 
 [dependencies]
+aes-gcm = "0.10"
 argon2 = "0.5"
 base64 = "0.22"
 chacha20poly1305 = { version = "0.10", features = ["std"] }
 libc = "0.2"
 nix = { version = "0.29", features = ["fs", "mount", "process", "reboot", "signal", "socket", "poll", "ioctl"] }
+pbkdf2 = { version = "0.12", features = ["hmac"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.10"
 toml = "0.8"
 zeroize = { version = "1.8", features = ["derive"] }
 
@@ -154,7 +173,6 @@ mod monitor;
 mod supervisor;
 mod systemd_compat;
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -178,6 +196,9 @@ use crate::systemd_compat::{
 const UNIT_DIR: &str = "/etc/rikki/services";
 const SYSTEMD_UNIT_DIR: &str = "/etc/systemd/system";
 const SOCKET_PATH: &str = "/run/rikki.sock";
+const FALLBACK_SOCKET_PATH: &str = "/tmp/rikki.sock";
+const NOTIFY_SOCKET_PATH: &str = "/run/rikki/notify.sock";
+const FALLBACK_NOTIFY_SOCKET_PATH: &str = "/tmp/rikki-notify.sock";
 
 fn mount_early_filesystems() {
     let mounts: &[(&str, &str, &str, MsFlags, Option<&str>)] = &[
@@ -208,6 +229,40 @@ fn setup_signal_fd() -> Result<SignalFd, nix::Error> {
     SignalFd::with_flags(&mask, SfdFlags::SFD_NONBLOCK | SfdFlags::SFD_CLOEXEC)
 }
 
+fn bind_monitor_server(is_pid1: bool) -> MonitorServer {
+    if let Ok(path) = std::env::var("RIKKI_SOCKET") {
+        if let Ok(srv) = MonitorServer::bind(&path) {
+            return srv;
+        }
+    }
+    match MonitorServer::bind(SOCKET_PATH) {
+        Ok(srv) => srv,
+        Err(err) => {
+            if !is_pid1 {
+                eprintln!(
+                    "[rikki] warning: could not bind {SOCKET_PATH} ({err}); falling back to {FALLBACK_SOCKET_PATH}"
+                );
+                MonitorServer::bind(FALLBACK_SOCKET_PATH)
+                    .expect("failed to bind fallback monitor socket")
+            } else {
+                panic!("failed to bind monitor socket at {SOCKET_PATH}: {err}");
+            }
+        }
+    }
+}
+
+fn bind_notify_server(is_pid1: bool) -> (Option<SdNotifyServer>, String) {
+    if let Ok(srv) = SdNotifyServer::bind(NOTIFY_SOCKET_PATH) {
+        return (Some(srv), NOTIFY_SOCKET_PATH.to_string());
+    }
+    if !is_pid1 {
+        if let Ok(srv) = SdNotifyServer::bind(FALLBACK_NOTIFY_SOCKET_PATH) {
+            return (Some(srv), FALLBACK_NOTIFY_SOCKET_PATH.to_string());
+        }
+    }
+    (None, NOTIFY_SOCKET_PATH.to_string())
+}
+
 fn main() {
     let boot_start = Instant::now();
     let is_pid1 = std::process::id() == 1;
@@ -217,8 +272,8 @@ fn main() {
     }
 
     // Initialize /run/systemd/system sentinel and sd_notify Unix datagram socket
-    init_systemd_compat_runtime();
-    let mut sd_notify = SdNotifyServer::bind("/run/rikki/notify.sock").ok();
+    let (mut sd_notify, active_notify_path) = bind_notify_server(is_pid1);
+    init_systemd_compat_runtime(&active_notify_path);
 
     // Open /dev/fb0 with automatic screen resolution detection (dark grey #181A1F UI)
     let mut gui = FramebufferGui::open_autodetect().ok();
@@ -235,9 +290,10 @@ fn main() {
     };
 
     // Load native Rikki TOML/.toml.enc units + legacy systemd .service units
-    let mut units = load_units_from_dir(Path::new(UNIT_DIR), vault_key.as_ref())
+    let unit_dir = std::env::var("RIKKI_UNIT_DIR").unwrap_or_else(|_| UNIT_DIR.to_string());
+    let mut units = load_units_from_dir(Path::new(&unit_dir), vault_key.as_ref())
         .unwrap_or_else(|err| {
-            eprintln!("[rikki] failed loading units from {UNIT_DIR}: {err}");
+            eprintln!("[rikki] failed loading units from {unit_dir}: {err}");
             Vec::new()
         });
 
@@ -250,10 +306,16 @@ fn main() {
         }
     }
 
-    let total_units = units.len().max(1);
-    let graph = BootGraph::build(&units).expect("dependency cycle detected in service graph");
-    let mut supervisor = Supervisor::new(units, boot_start);
-    let mut monitor = MonitorServer::bind(SOCKET_PATH).expect("failed to bind monitor socket");
+    let mut graph = match BootGraph::build(&units) {
+        Ok(g) => g,
+        Err(err) => {
+            eprintln!("[rikki] warning: {err}; falling back to dependency-free boot order");
+            BootGraph::build_flat(&units)
+        }
+    };
+
+    let mut supervisor = Supervisor::new(units, boot_start, active_notify_path, is_pid1);
+    let mut monitor = bind_monitor_server(is_pid1);
     let sigfd = setup_signal_fd().expect("failed to initialize signalfd");
 
     if let Some(fb) = gui.as_mut() {
@@ -318,31 +380,41 @@ fn main() {
 
         if let Some(fb) = gui.as_mut() {
             if !login_launched {
-                let progress = (completed.len() as f32 / total_units as f32).clamp(0.08, 1.0);
-                let label = format!("Started {}/{} services", completed.len(), total_units);
+                let total_units = supervisor.bootable_count();
+                let done_units = completed.len();
+                let progress = if total_units == 0 {
+                    1.0
+                } else {
+                    (done_units as f32 / total_units as f32).clamp(0.08, 1.0)
+                };
+                let label = format!("Started {done_units}/{total_units} services");
                 fb.render_boot_splash(progress, &label);
-                if completed.len() >= total_units {
+                if total_units == 0 || done_units >= total_units {
                     login_launched = true;
-                    // Transition directly into the dark grey graphical login manager
                     fb.render_login_manager("rikki", "Wayland");
                 }
             }
         }
 
-        // 3. Process scheduled restart backoffs
+        // 4. Process scheduled restart backoffs
         supervisor.process_restarts(vault_key.as_ref());
 
-        // 4. Service real-time monitoring socket & control commands
-        monitor.poll_and_dispatch(&mut supervisor, &mut vault_key);
+        // 5. Service real-time monitoring socket & control commands
+        if monitor.poll_and_dispatch(&mut supervisor, &mut vault_key) {
+            let refreshed_units = supervisor.snapshot_units();
+            if let Ok(next_graph) = BootGraph::build(&refreshed_units) {
+                graph = next_graph;
+            }
+        }
 
-        // 5. Broadcast live CPU/RAM telemetry every 250ms to connected subscribers
+        // 6. Broadcast live CPU/RAM telemetry every 250ms to connected subscribers
         if last_sample.elapsed() >= Duration::from_millis(250) {
             let snapshot = monitor.sample_metrics(&supervisor);
             monitor.broadcast_snapshot(&snapshot);
             last_sample = Instant::now();
         }
 
-        // 6. Graceful shutdown sequence
+        // 7. Graceful shutdown sequence
         if let Some(mode) = shutdown_requested {
             supervisor.stop_all_gracefully(Duration::from_secs(5));
             vault_key = None; // Zeroizes key material from memory before halt
@@ -355,8 +427,6 @@ fn main() {
 
         std::thread::sleep(Duration::from_millis(5));
     }
-
-    let _ = HashMap::<String, ()>::new();
 }
 RIKKI_FILE_EOF_2
 
@@ -415,6 +485,24 @@ fn default_restart_delay() -> u64 {
     250
 }
 
+fn locked_placeholder(stem: String, path: PathBuf) -> ServiceUnit {
+    ServiceUnit {
+        name: stem,
+        exec: String::new(),
+        args: Vec::new(),
+        after: Vec::new(),
+        env: HashMap::new(),
+        restart: RestartPolicy::OnFailure,
+        restart_delay_ms: 250,
+        encrypted: true,
+        memory_max_mb: None,
+        cpu_quota_pct: None,
+        notify_ready: false,
+        source_path: path,
+        locked: true,
+    }
+}
+
 pub fn load_units_from_dir(
     dir: &Path,
     vault_key: Option<&VaultKey>,
@@ -429,39 +517,57 @@ pub fn load_units_from_dir(
         let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
 
         if file_name.ends_with(".toml") {
-            let raw = fs::read_to_string(&path)?;
-            let mut unit: ServiceUnit = toml::from_str(&raw)?;
-            unit.source_path = path;
-            units.push(unit);
+            match fs::read_to_string(&path) {
+                Ok(raw) => match toml::from_str::<ServiceUnit>(&raw) {
+                    Ok(mut unit) => {
+                        unit.source_path = path;
+                        units.push(unit);
+                    }
+                    Err(err) => {
+                        eprintln!("[rikki] warning: invalid TOML in {}: {err}", path.display());
+                    }
+                },
+                Err(err) => {
+                    eprintln!("[rikki] warning: failed reading {}: {err}", path.display());
+                }
+            }
         } else if file_name.ends_with(".toml.enc") {
             let stem = file_name.trim_end_matches(".toml.enc").to_string();
-            let raw_bytes = fs::read(&path)?;
-            match vault_key {
-                Some(key) => {
-                    let plaintext = decrypt_envelope(&raw_bytes, key)?;
-                    let mut unit: ServiceUnit = toml::from_str(&plaintext)?;
-                    unit.encrypted = true;
-                    unit.locked = false;
-                    unit.source_path = path;
-                    units.push(unit);
+            let raw_bytes = match fs::read(&path) {
+                Ok(b) => b,
+                Err(err) => {
+                    eprintln!("[rikki] warning: failed reading {}: {err}", path.display());
+                    continue;
                 }
+            };
+            match vault_key {
+                Some(key) => match decrypt_envelope(&raw_bytes, key) {
+                    Ok(plaintext) => match toml::from_str::<ServiceUnit>(&plaintext) {
+                        Ok(mut unit) => {
+                            unit.encrypted = true;
+                            unit.locked = false;
+                            unit.source_path = path;
+                            units.push(unit);
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "[rikki] warning: decrypted unit {} has invalid TOML: {err}",
+                                path.display()
+                            );
+                            units.push(locked_placeholder(stem, path));
+                        }
+                    },
+                    Err(err) => {
+                        eprintln!(
+                            "[rikki] warning: could not auto-decrypt {} with keyfile ({err}); waiting for rikkictl unlock",
+                            path.display()
+                        );
+                        units.push(locked_placeholder(stem, path));
+                    }
+                },
                 None => {
-                    // Register a locked placeholder so rikkictl unlock can boot it later
-                    units.push(ServiceUnit {
-                        name: stem,
-                        exec: String::new(),
-                        args: Vec::new(),
-                        after: Vec::new(),
-                        env: HashMap::new(),
-                        restart: RestartPolicy::OnFailure,
-                        restart_delay_ms: 250,
-                        encrypted: true,
-                        memory_max_mb: None,
-                        cpu_quota_pct: None,
-                        notify_ready: false,
-                        source_path: path,
-                        locked: true,
-                    });
+                    // Register a locked placeholder so rikkictl unlock can decrypt & boot it later
+                    units.push(locked_placeholder(stem, path));
                 }
             }
         }
@@ -489,19 +595,31 @@ impl BootGraph {
         let mut dependents: HashMap<String, Vec<String>> = HashMap::new();
         let mut indegree: HashMap<String, usize> = HashMap::new();
 
+        let known: HashSet<&str> = units.iter().map(|u| u.name.as_str()).collect();
+
         for unit in units {
-            deps.insert(unit.name.clone(), unit.after.clone());
+            let mut filtered_deps = Vec::new();
+            for dep in &unit.after {
+                if known.contains(dep.as_str()) {
+                    if !filtered_deps.contains(dep) {
+                        filtered_deps.push(dep.clone());
+                    }
+                } else {
+                    eprintln!(
+                        "[rikki] warning: service '{}' ignores missing dependency '{}'",
+                        unit.name, dep
+                    );
+                }
+            }
+            deps.insert(unit.name.clone(), filtered_deps);
             indegree.entry(unit.name.clone()).or_insert(0);
             dependents.entry(unit.name.clone()).or_default();
         }
 
-        for unit in units {
-            for dep in &unit.after {
-                if !deps.contains_key(dep) {
-                    return Err(format!("service '{}' depends on unknown unit '{}'", unit.name, dep));
-                }
-                dependents.entry(dep.clone()).or_default().push(unit.name.clone());
-                *indegree.entry(unit.name.clone()).or_insert(0) += 1;
+        for (name, reqs) in &deps {
+            for dep in reqs {
+                dependents.entry(dep.clone()).or_default().push(name.clone());
+                *indegree.entry(name.clone()).or_insert(0) += 1;
             }
         }
 
@@ -551,6 +669,23 @@ impl BootGraph {
         })
     }
 
+    /// Emergency fallback graph with zero edges so PID 1 stays bootable even if a user creates a cycle.
+    pub fn build_flat(units: &[ServiceUnit]) -> Self {
+        let mut deps = HashMap::new();
+        let mut dependents = HashMap::new();
+        let mut critical_depth = HashMap::new();
+        for unit in units {
+            deps.insert(unit.name.clone(), Vec::new());
+            dependents.insert(unit.name.clone(), Vec::new());
+            critical_depth.insert(unit.name.clone(), 0);
+        }
+        Self {
+            deps,
+            dependents,
+            critical_depth,
+        }
+    }
+
     /// Returns all services whose dependencies have finished starting,
     /// ordered by critical-path priority to minimize wall-clock boot latency.
     pub fn ready_to_start(&self, completed: &HashSet<String>) -> Vec<String> {
@@ -572,6 +707,7 @@ impl BootGraph {
         ready
     }
 
+    #[allow(dead_code)]
     pub fn dependents_of(&self, name: &str) -> &[String] {
         self.dependents.get(name).map(|v| v.as_slice()).unwrap_or(&[])
     }
@@ -584,16 +720,22 @@ use std::io::Write;
 use std::os::unix::io::OwnedFd;
 use std::path::Path;
 
+use aes_gcm::{Aes256Gcm, Key as AesKey, Nonce as AesNonce};
 use argon2::Argon2;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use base64::Engine;
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use nix::sys::memfd::{memfd_create, MemFdCreateFlag};
+use pbkdf2::pbkdf2_hmac;
 use rand_core::{OsRng, RngCore};
+use sha2::Sha256;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 const ENVELOPE_MAGIC: &[u8; 8] = b"RKKENC01";
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
+const PBKDF2_ROUNDS: u32 = 120_000;
 
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct VaultKey {
@@ -609,6 +751,12 @@ impl VaultKey {
         Ok(Self { bytes: out })
     }
 
+    pub fn from_passphrase_pbkdf2(passphrase: &str, salt: &[u8; SALT_LEN]) -> Self {
+        let mut out = [0u8; 32];
+        pbkdf2_hmac::<Sha256>(passphrase.as_bytes(), salt, PBKDF2_ROUNDS, &mut out);
+        Self { bytes: out }
+    }
+
     pub fn try_load_keyfile(path: &Path) -> Result<Self, String> {
         let data = fs::read(path).map_err(|e| e.to_string())?;
         if data.len() < 32 {
@@ -620,8 +768,29 @@ impl VaultKey {
     }
 }
 
+/// Unwraps optional PEM armor ("-----BEGIN RIKKI SEALED UNIT-----") into raw RKKENC01 bytes.
+fn decode_envelope_bytes(input: &[u8]) -> Result<Vec<u8>, String> {
+    if input.starts_with(ENVELOPE_MAGIC) {
+        return Ok(input.to_vec());
+    }
+
+    let text = std::str::from_utf8(input)
+        .map_err(|_| "invalid envelope magic header (not RKKENC01 binary or PEM)".to_string())?;
+
+    let b64: String = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("-----BEGIN") && !l.starts_with("-----END"))
+        .collect();
+
+    BASE64_STD
+        .decode(b64.as_bytes())
+        .map_err(|e| format!("base64 decode failed: {e}"))
+}
+
 /// Seals a plaintext TOML service unit or environment bundle into RKKENC01 format:
 /// [8B MAGIC][16B SALT][12B NONCE][CIPHERTEXT + 16B POLY1305 TAG]
+#[allow(dead_code)]
 pub fn encrypt_envelope(plaintext: &str, passphrase: &str) -> Result<Vec<u8>, String> {
     let mut salt = [0u8; SALT_LEN];
     let mut nonce_bytes = [0u8; NONCE_LEN];
@@ -642,7 +811,9 @@ pub fn encrypt_envelope(plaintext: &str, passphrase: &str) -> Result<Vec<u8>, St
     Ok(out)
 }
 
-pub fn decrypt_envelope(envelope: &[u8], key: &VaultKey) -> Result<String, String> {
+/// Decrypts an RKKENC01 envelope (raw binary or PEM-armored) using a pre-derived 32-byte VaultKey.
+pub fn decrypt_envelope(raw_input: &[u8], key: &VaultKey) -> Result<String, String> {
+    let envelope = decode_envelope_bytes(raw_input)?;
     if envelope.len() < 8 + SALT_LEN + NONCE_LEN + 16 {
         return Err("truncated encrypted service envelope".into());
     }
@@ -653,21 +824,68 @@ pub fn decrypt_envelope(envelope: &[u8], key: &VaultKey) -> Result<String, Strin
     let nonce_bytes = &envelope[8 + SALT_LEN..8 + SALT_LEN + NONCE_LEN];
     let ciphertext = &envelope[8 + SALT_LEN + NONCE_LEN..];
 
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(&key.bytes));
-    let mut plaintext = cipher
-        .decrypt(Nonce::from_slice(nonce_bytes), ciphertext)
-        .map_err(|_| "authentication tag mismatch (wrong key or tampered unit)".to_string())?;
+    let chacha = ChaCha20Poly1305::new(Key::from_slice(&key.bytes));
+    let mut plaintext = match chacha.decrypt(Nonce::from_slice(nonce_bytes), ciphertext) {
+        Ok(pt) => pt,
+        Err(_) => {
+            let aes = Aes256Gcm::new(AesKey::<Aes256Gcm>::from_slice(&key.bytes));
+            aes.decrypt(AesNonce::from_slice(nonce_bytes), ciphertext)
+                .map_err(|_| "authentication tag mismatch (wrong key or tampered unit)".to_string())?
+        }
+    };
 
     let decoded = String::from_utf8(plaintext.clone()).map_err(|e| e.to_string())?;
     plaintext.zeroize();
     Ok(decoded)
 }
 
+/// Decrypts an RKKENC01 envelope using a passphrase and the envelope's embedded 16-byte salt.
+/// Supports both native Argon2id + ChaCha20-Poly1305 and WebCrypto PBKDF2-SHA256 + AES-256-GCM envelopes.
+pub fn decrypt_envelope_with_passphrase(
+    raw_input: &[u8],
+    passphrase: &str,
+) -> Result<(String, VaultKey), String> {
+    let envelope = decode_envelope_bytes(raw_input)?;
+    if envelope.len() < 8 + SALT_LEN + NONCE_LEN + 16 {
+        return Err("truncated encrypted service envelope".into());
+    }
+    if &envelope[..8] != ENVELOPE_MAGIC {
+        return Err("invalid envelope magic header".into());
+    }
+
+    let mut salt = [0u8; SALT_LEN];
+    salt.copy_from_slice(&envelope[8..8 + SALT_LEN]);
+    let nonce_bytes = &envelope[8 + SALT_LEN..8 + SALT_LEN + NONCE_LEN];
+    let ciphertext = &envelope[8 + SALT_LEN + NONCE_LEN..];
+
+    // 1. Native Rust Argon2id + ChaCha20-Poly1305
+    if let Ok(argon_key) = VaultKey::from_passphrase(passphrase, &salt) {
+        let chacha = ChaCha20Poly1305::new(Key::from_slice(&argon_key.bytes));
+        if let Ok(mut plaintext) = chacha.decrypt(Nonce::from_slice(nonce_bytes), ciphertext) {
+            let decoded = String::from_utf8(plaintext.clone()).map_err(|e| e.to_string())?;
+            plaintext.zeroize();
+            return Ok((decoded, argon_key));
+        }
+    }
+
+    // 2. WebCrypto-compatible PBKDF2-HMAC-SHA256 + AES-256-GCM
+    let pbkdf2_key = VaultKey::from_passphrase_pbkdf2(passphrase, &salt);
+    let aes = Aes256Gcm::new(AesKey::<Aes256Gcm>::from_slice(&pbkdf2_key.bytes));
+    let mut plaintext = aes
+        .decrypt(AesNonce::from_slice(nonce_bytes), ciphertext)
+        .map_err(|_| "authentication tag mismatch (wrong passphrase or tampered unit)".to_string())?;
+
+    let decoded = String::from_utf8(plaintext.clone()).map_err(|e| e.to_string())?;
+    plaintext.zeroize();
+    Ok((decoded, pbkdf2_key))
+}
+
 /// Stages decrypted secrets into an anonymous RAM-only file descriptor via memfd_create.
 /// Never touches disk; automatically destroyed when the child process exits.
+#[allow(dead_code)]
 pub fn stage_secrets_memfd(name: &str, env_payload: &[u8]) -> Result<OwnedFd, String> {
     let label = std::ffi::CString::new(format!("rikki-sec-{name}")).map_err(|e| e.to_string())?;
-    let fd = memfd_create(&label, MemFdCreateFlag::MFD_CLOEXEC)
+    let fd = memfd_create(label.as_c_str(), MemFdCreateFlag::MFD_CLOEXEC)
         .map_err(|e| format!("memfd_create failed: {e}"))?;
 
     let mut file = std::fs::File::from(fd);
@@ -678,7 +896,7 @@ RIKKI_FILE_EOF_5
 
 cat <<'RIKKI_FILE_EOF_6' > "$OUT_DIR/src/supervisor.rs"
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -688,7 +906,7 @@ use nix::unistd::Pid;
 use serde::Serialize;
 
 use crate::config::{RestartPolicy, ServiceUnit};
-use crate::crypto::VaultKey;
+use crate::crypto::{decrypt_envelope_with_passphrase, VaultKey};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -708,6 +926,7 @@ pub struct ManagedService {
     pub restarts: u32,
     pub boot_start_ms: Option<u64>,
     pub boot_ready_ms: Option<u64>,
+    pub started_at: Option<Instant>,
     pub next_restart_at: Option<Instant>,
     pub logs: VecDeque<String>,
 }
@@ -716,10 +935,24 @@ pub struct Supervisor {
     pub services: HashMap<String, ManagedService>,
     pid_index: HashMap<Pid, String>,
     boot_origin: Instant,
+    notify_socket: String,
+    log_dir: String,
 }
 
 impl Supervisor {
-    pub fn new(units: Vec<ServiceUnit>, boot_origin: Instant) -> Self {
+    pub fn new(
+        units: Vec<ServiceUnit>,
+        boot_origin: Instant,
+        notify_socket: String,
+        is_pid1: bool,
+    ) -> Self {
+        let log_dir = if is_pid1 {
+            "/run/rikki/logs".to_string()
+        } else {
+            "/tmp/rikki-logs".to_string()
+        };
+        let _ = fs::create_dir_all(&log_dir);
+
         let mut services = HashMap::new();
         for unit in units {
             let initial = if unit.locked {
@@ -736,6 +969,7 @@ impl Supervisor {
                     restarts: 0,
                     boot_start_ms: None,
                     boot_ready_ms: None,
+                    started_at: None,
                     next_restart_at: None,
                     logs: VecDeque::with_capacity(256),
                 },
@@ -745,6 +979,8 @@ impl Supervisor {
             services,
             pid_index: HashMap::new(),
             boot_origin,
+            notify_socket,
+            log_dir,
         }
     }
 
@@ -756,6 +992,17 @@ impl Supervisor {
             .collect()
     }
 
+    pub fn bootable_count(&self) -> usize {
+        self.services
+            .values()
+            .filter(|s| s.state != ServiceState::Locked)
+            .count()
+    }
+
+    pub fn snapshot_units(&self) -> Vec<ServiceUnit> {
+        self.services.values().map(|s| s.unit.clone()).collect()
+    }
+
     pub fn state_of(&self, name: &str) -> Option<ServiceState> {
         self.services.get(name).map(|s| s.state)
     }
@@ -764,7 +1011,10 @@ impl Supervisor {
         let cg_dir = format!("/sys/fs/cgroup/rikki.slice/{}", unit.name);
         if fs::create_dir_all(&cg_dir).is_ok() {
             if let Some(mem_mb) = unit.memory_max_mb {
-                let _ = fs::write(format!("{cg_dir}/memory.max"), (mem_mb * 1024 * 1024).to_string());
+                let _ = fs::write(
+                    format!("{cg_dir}/memory.max"),
+                    (mem_mb * 1024 * 1024).to_string(),
+                );
             }
             if let Some(cpu_pct) = unit.cpu_quota_pct {
                 let quota_us = (cpu_pct as u64) * 1000;
@@ -774,7 +1024,21 @@ impl Supervisor {
         }
     }
 
+    fn open_service_stdio(&self, name: &str) -> (Stdio, Stdio) {
+        let log_path = format!("{}/{}.log", self.log_dir, name);
+        match OpenOptions::new().create(true).append(true).open(&log_path) {
+            Ok(out_file) => match out_file.try_clone() {
+                Ok(err_file) => (Stdio::from(out_file), Stdio::from(err_file)),
+                Err(_) => (Stdio::from(out_file), Stdio::null()),
+            },
+            Err(_) => (Stdio::null(), Stdio::null()),
+        }
+    }
+
     pub fn start_service(&mut self, name: &str, _vault_key: Option<&VaultKey>) {
+        let (stdout, stderr) = self.open_service_stdio(name);
+        let notify_sock = self.notify_socket.clone();
+
         let Some(svc) = self.services.get_mut(name) else {
             return;
         };
@@ -782,22 +1046,30 @@ impl Supervisor {
             svc.state = ServiceState::Locked;
             return;
         }
+        if svc.unit.exec.is_empty() {
+            svc.state = ServiceState::Failed;
+            svc.logs.push_back("empty exec path".into());
+            return;
+        }
 
         let now_ms = self.boot_origin.elapsed().as_millis() as u64;
         svc.boot_start_ms = Some(now_ms);
+        svc.started_at = Some(Instant::now());
         svc.state = ServiceState::Starting;
 
         let mut cmd = Command::new(&svc.unit.exec);
         cmd.args(&svc.unit.args)
             .envs(&svc.unit.env)
+            .env("NOTIFY_SOCKET", &notify_sock)
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stdout(stdout)
+            .stderr(stderr);
 
-        // Place child in its own process group for clean subtree termination
+        // Place child in its own session/process group for clean subtree termination
         unsafe {
             cmd.pre_exec(|| {
-                nix::unistd::setsid().map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+                nix::unistd::setsid()
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
                 Ok(())
             });
         }
@@ -808,9 +1080,16 @@ impl Supervisor {
                 let pid = Pid::from_raw(raw_pid as i32);
                 Self::apply_cgroup_limits(&svc.unit, raw_pid);
                 svc.pid = Some(pid);
-                svc.state = ServiceState::Running;
-                svc.boot_ready_ms = Some(self.boot_origin.elapsed().as_millis() as u64);
-                svc.logs.push_back(format!("[+{now_ms}ms] spawned pid={raw_pid} exec={}", svc.unit.exec));
+                if svc.unit.notify_ready {
+                    svc.state = ServiceState::Starting;
+                } else {
+                    svc.state = ServiceState::Running;
+                    svc.boot_ready_ms = Some(self.boot_origin.elapsed().as_millis() as u64);
+                }
+                svc.logs.push_back(format!(
+                    "[+{now_ms}ms] spawned pid={raw_pid} exec={}",
+                    svc.unit.exec
+                ));
                 self.pid_index.insert(pid, name.to_string());
             }
             Err(err) => {
@@ -820,18 +1099,83 @@ impl Supervisor {
         }
     }
 
+    /// Promotes notify_ready services after a bounded grace period if READY=1 never arrives.
     pub fn poll_readiness_pipes(&mut self) {
-        // Services using NOTIFY_FD or NOTIFY_SOCKET signal readiness without sleep-polling loops.
+        let now_ms = self.boot_origin.elapsed().as_millis() as u64;
+        for svc in self.services.values_mut() {
+            if svc.state == ServiceState::Starting && svc.unit.notify_ready {
+                if let Some(started) = svc.started_at {
+                    if started.elapsed() >= Duration::from_secs(3) {
+                        svc.state = ServiceState::Running;
+                        svc.boot_ready_ms = Some(now_ms);
+                        svc.logs.push_back("readiness timeout fallback: marked running".into());
+                    }
+                }
+            }
+        }
     }
 
     pub fn mark_ready_by_pid(&mut self, pid: Pid) {
-        if let Some(name) = self.pid_index.get(&pid).cloned() {
+        let target_name = if pid.as_raw() > 0 {
+            self.pid_index.get(&pid).cloned()
+        } else {
+            self.services
+                .iter()
+                .find(|(_, s)| s.state == ServiceState::Starting && s.unit.notify_ready)
+                .map(|(name, _)| name.clone())
+        };
+
+        if let Some(name) = target_name {
             if let Some(svc) = self.services.get_mut(&name) {
                 svc.state = ServiceState::Running;
                 svc.boot_ready_ms = Some(self.boot_origin.elapsed().as_millis() as u64);
-                svc.logs.push_back(format!("sd_notify READY=1 received from pid={pid}"));
+                svc.logs.push_back(format!("sd_notify READY=1 received (pid={pid})"));
             }
         }
+    }
+
+    /// Decrypts all locked .toml.enc units using each file's embedded salt and transitions them to Pending.
+    pub fn unlock_locked_units(&mut self, passphrase: &str) -> (usize, Option<VaultKey>) {
+        let locked_names: Vec<String> = self
+            .services
+            .iter()
+            .filter(|(_, s)| s.unit.locked)
+            .map(|(name, _)| name.clone())
+            .collect();
+
+        let mut unlocked_count = 0usize;
+        let mut last_key: Option<VaultKey> = None;
+
+        for name in locked_names {
+            let Some(svc) = self.services.get_mut(&name) else {
+                continue;
+            };
+            let Ok(raw_bytes) = fs::read(&svc.unit.source_path) else {
+                continue;
+            };
+            match decrypt_envelope_with_passphrase(&raw_bytes, passphrase) {
+                Ok((plaintext, key)) => match toml::from_str::<ServiceUnit>(&plaintext) {
+                    Ok(mut decrypted_unit) => {
+                        decrypted_unit.encrypted = true;
+                        decrypted_unit.locked = false;
+                        decrypted_unit.source_path = svc.unit.source_path.clone();
+                        svc.unit = decrypted_unit;
+                        svc.state = ServiceState::Pending;
+                        svc.logs.push_back("vault envelope unsealed in RAM".into());
+                        unlocked_count += 1;
+                        last_key = Some(key);
+                    }
+                    Err(err) => {
+                        svc.logs.push_back(format!("decrypted TOML parse error: {err}"));
+                    }
+                },
+                Err(err) => {
+                    svc.logs.push_back(format!("unlock failed: {err}"));
+                }
+            }
+        }
+
+        (unlocked_count, last_key)
     }
 
     pub fn handle_exit(&mut self, pid: Pid, code: Option<i32>, signal: Option<i32>) {
@@ -852,7 +1196,8 @@ impl Supervisor {
 
             if should_restart {
                 svc.restarts += 1;
-                let backoff = (svc.unit.restart_delay_ms * 2u64.pow(svc.restarts.min(5))).min(15_000);
+                let backoff =
+                    (svc.unit.restart_delay_ms * 2u64.pow(svc.restarts.min(5))).min(15_000);
                 svc.next_restart_at = Some(Instant::now() + Duration::from_millis(backoff));
             }
         }
@@ -880,7 +1225,10 @@ impl Supervisor {
         if let Some(svc) = self.services.get_mut(name) {
             svc.next_restart_at = None;
             if let Some(pid) = svc.pid {
-                let _ = kill(pid, Signal::SIGTERM);
+                let pgrp = Pid::from_raw(-pid.as_raw());
+                if kill(pgrp, Signal::SIGTERM).is_err() {
+                    let _ = kill(pid, Signal::SIGTERM);
+                }
             }
             svc.state = ServiceState::Stopped;
         }
@@ -889,13 +1237,19 @@ impl Supervisor {
     pub fn stop_all_gracefully(&mut self, timeout: Duration) {
         for svc in self.services.values() {
             if let Some(pid) = svc.pid {
-                let _ = kill(pid, Signal::SIGTERM);
+                let pgrp = Pid::from_raw(-pid.as_raw());
+                if kill(pgrp, Signal::SIGTERM).is_err() {
+                    let _ = kill(pid, Signal::SIGTERM);
+                }
             }
         }
         std::thread::sleep(timeout.min(Duration::from_millis(500)));
         for svc in self.services.values() {
             if let Some(pid) = svc.pid {
-                let _ = kill(pid, Signal::SIGKILL);
+                let pgrp = Pid::from_raw(-pid.as_raw());
+                if kill(pgrp, Signal::SIGKILL).is_err() {
+                    let _ = kill(pid, Signal::SIGKILL);
+                }
             }
         }
     }
@@ -909,6 +1263,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::crypto::VaultKey;
 use crate::supervisor::{ServiceState, Supervisor};
@@ -949,10 +1304,14 @@ pub struct MonitorServer {
 
 impl MonitorServer {
     pub fn bind(socket_path: &str) -> std::io::Result<Self> {
-        if Path::new(socket_path).exists() {
-            let _ = fs::remove_file(socket_path);
+        let path = Path::new(socket_path);
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
         }
-        let listener = UnixListener::bind(socket_path)?;
+        if path.exists() {
+            let _ = fs::remove_file(path);
+        }
+        let listener = UnixListener::bind(path)?;
         listener.set_nonblocking(true)?;
         Ok(Self {
             listener,
@@ -960,41 +1319,68 @@ impl MonitorServer {
         })
     }
 
-    pub fn poll_and_dispatch(&mut self, supervisor: &mut Supervisor, vault_key: &mut Option<VaultKey>) {
+    /// Returns true if newly unlocked units require rebuilding the boot dependency graph.
+    pub fn poll_and_dispatch(
+        &mut self,
+        supervisor: &mut Supervisor,
+        vault_key: &mut Option<VaultKey>,
+    ) -> bool {
+        let mut graph_dirty = false;
+
         while let Ok((mut stream, _)) = self.listener.accept() {
             let mut line = String::new();
-            let mut reader = BufReader::new(&stream);
-            if reader.read_line(&mut line).is_ok() {
-                if let Ok(cmd) = serde_json::from_str::<ControlCommand>(&line) {
-                    match cmd {
-                        ControlCommand::Status => {
-                            let snap = self.sample_metrics(supervisor);
-                            let _ = writeln!(stream, "{}", serde_json::to_string(&snap).unwrap_or_default());
-                        }
-                        ControlCommand::Subscribe => {
-                            let _ = stream.set_nonblocking(true);
-                            self.subscribers.push(stream);
-                        }
-                        ControlCommand::Start { service } => {
-                            supervisor.start_service(&service, vault_key.as_ref());
-                        }
-                        ControlCommand::Stop { service } => {
-                            supervisor.stop_service(&service);
-                        }
-                        ControlCommand::Restart { service } => {
-                            supervisor.stop_service(&service);
-                            supervisor.start_service(&service, vault_key.as_ref());
-                        }
-                        ControlCommand::Unlock { passphrase } => {
-                            let salt = [0u8; 16]; // Read per-unit salt header in full unlock path
-                            if let Ok(key) = VaultKey::from_passphrase(&passphrase, &salt) {
-                                *vault_key = Some(key);
-                            }
-                        }
+            let read_ok = {
+                let mut reader = BufReader::new(&stream);
+                reader.read_line(&mut line).is_ok()
+            };
+
+            if !read_ok {
+                continue;
+            }
+
+            match serde_json::from_str::<ControlCommand>(&line) {
+                Ok(ControlCommand::Status) => {
+                    let snap = self.sample_metrics(supervisor);
+                    let _ = writeln!(stream, "{}", serde_json::to_string(&snap).unwrap_or_default());
+                }
+                Ok(ControlCommand::Subscribe) => {
+                    let _ = stream.set_nonblocking(true);
+                    self.subscribers.push(stream);
+                }
+                Ok(ControlCommand::Start { service }) => {
+                    supervisor.start_service(&service, vault_key.as_ref());
+                    let _ = writeln!(stream, "{}", json!({ "ok": true, "action": "start", "service": service }));
+                }
+                Ok(ControlCommand::Stop { service }) => {
+                    supervisor.stop_service(&service);
+                    let _ = writeln!(stream, "{}", json!({ "ok": true, "action": "stop", "service": service }));
+                }
+                Ok(ControlCommand::Restart { service }) => {
+                    supervisor.stop_service(&service);
+                    supervisor.start_service(&service, vault_key.as_ref());
+                    let _ = writeln!(stream, "{}", json!({ "ok": true, "action": "restart", "service": service }));
+                }
+                Ok(ControlCommand::Unlock { passphrase }) => {
+                    let (unlocked, derived) = supervisor.unlock_locked_units(&passphrase);
+                    if let Some(k) = derived {
+                        *vault_key = Some(k);
                     }
+                    if unlocked > 0 {
+                        graph_dirty = true;
+                    }
+                    let _ = writeln!(
+                        stream,
+                        "{}",
+                        json!({ "ok": unlocked > 0, "unlocked": unlocked })
+                    );
+                }
+                Err(err) => {
+                    let _ = writeln!(stream, "{}", json!({ "ok": false, "error": err.to_string() }));
                 }
             }
         }
+
+        graph_dirty
     }
 
     pub fn sample_metrics(&self, supervisor: &Supervisor) -> TelemetrySnapshot {
@@ -1074,12 +1460,13 @@ RIKKI_FILE_EOF_7
 
 cat <<'RIKKI_FILE_EOF_8' > "$OUT_DIR/src/fb_gui.rs"
 use std::fs::{self, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::io::AsRawFd;
 use std::time::{Duration, Instant};
 
-/// Linux FBIOGET_VSCREENINFO ioctl request code
+/// Linux framebuffer ioctl request codes
 const FBIOGET_VSCREENINFO: u64 = 0x4600;
+const FBIOGET_FSCREENINFO: u64 = 0x4602;
 
 /// Dark grey display palette matching the Rikki graphical theme
 const BG_DARK_GREY: u32 = 0x0018_1A1F;
@@ -1088,9 +1475,9 @@ const BORDER_GREY: u32 = 0x0033_3946;
 const BAR_TRACK: u32 = 0x002B_303B;
 const ACCENT_COPPER: u32 = 0x00D9_6B27;
 const TEXT_LIGHT: u32 = 0x00E6_EDF3;
+const TEXT_MUTED: u32 = 0x008B_98AB;
 
 #[repr(C)]
-#[derive(Default)]
 struct FbVarScreenInfo {
     xres: u32,
     yres: u32,
@@ -1100,6 +1487,56 @@ struct FbVarScreenInfo {
     yoffset: u32,
     bits_per_pixel: u32,
     _padding: [u32; 33],
+}
+
+impl Default for FbVarScreenInfo {
+    fn default() -> Self {
+        Self {
+            xres: 0,
+            yres: 0,
+            xres_virtual: 0,
+            yres_virtual: 0,
+            xoffset: 0,
+            yoffset: 0,
+            bits_per_pixel: 32,
+            _padding: [0u32; 33],
+        }
+    }
+}
+
+#[repr(C)]
+struct FbFixScreenInfo {
+    id: [u8; 16],
+    smem_start: usize,
+    smem_len: u32,
+    fb_type: u32,
+    type_aux: u32,
+    visual: u32,
+    xpanstep: u16,
+    ypanstep: u16,
+    ywrapstep: u16,
+    _pad0: u16,
+    line_length: u32,
+    _rest: [u8; 32],
+}
+
+impl Default for FbFixScreenInfo {
+    fn default() -> Self {
+        Self {
+            id: [0u8; 16],
+            smem_start: 0,
+            smem_len: 0,
+            fb_type: 0,
+            type_aux: 0,
+            visual: 0,
+            xpanstep: 0,
+            ypanstep: 0,
+            ywrapstep: 0,
+            _pad0: 0,
+            line_length: 0,
+            _rest: [0u8; 32],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1115,6 +1552,7 @@ pub struct DisplayResolution {
     pub width: u32,
     pub height: u32,
     pub bpp: u32,
+    pub line_length: u32,
 }
 
 pub struct FramebufferGui {
@@ -1124,8 +1562,8 @@ pub struct FramebufferGui {
 }
 
 impl FramebufferGui {
-    /// Automatically detects native screen resolution via FBIOGET_VSCREENINFO ioctl,
-    /// falling back to /sys/class/graphics/fb0/virtual_size when running under simplefb/efifb.
+    /// Automatically detects native screen resolution and row stride via FBIOGET_VSCREENINFO
+    /// and FBIOGET_FSCREENINFO, falling back to /sys/class/graphics/fb0/virtual_size.
     pub fn open_autodetect() -> Result<Self, std::io::Error> {
         let fb_file = OpenOptions::new().read(true).write(true).open("/dev/fb0")?;
         let res = Self::detect_resolution(fb_file.as_raw_fd());
@@ -1138,13 +1576,32 @@ impl FramebufferGui {
     }
 
     fn detect_resolution(fd: i32) -> DisplayResolution {
-        let mut info = FbVarScreenInfo::default();
-        let ok = unsafe { libc::ioctl(fd, FBIOGET_VSCREENINFO as _, &mut info) == 0 };
-        if ok && info.xres >= 640 && info.yres >= 480 {
+        let mut var_info = FbVarScreenInfo::default();
+        let mut fix_info = FbFixScreenInfo::default();
+
+        let var_ok =
+            unsafe { libc::ioctl(fd, FBIOGET_VSCREENINFO as libc::Ioctl, &mut var_info) == 0 };
+        let fix_ok =
+            unsafe { libc::ioctl(fd, FBIOGET_FSCREENINFO as libc::Ioctl, &mut fix_info) == 0 };
+
+        if var_ok && var_info.xres >= 640 && var_info.yres >= 480 {
+            let bpp = if var_info.bits_per_pixel == 0 {
+                32
+            } else {
+                var_info.bits_per_pixel
+            };
+            let bytes_per_pixel = (bpp / 8).max(2);
+            let min_stride = var_info.xres.saturating_mul(bytes_per_pixel);
+            let line_length = if fix_ok && fix_info.line_length >= min_stride {
+                fix_info.line_length
+            } else {
+                min_stride
+            };
             return DisplayResolution {
-                width: info.xres,
-                height: info.yres,
-                bpp: if info.bits_per_pixel == 0 { 32 } else { info.bits_per_pixel },
+                width: var_info.xres,
+                height: var_info.yres,
+                bpp,
+                line_length,
             };
         }
 
@@ -1160,6 +1617,7 @@ impl FramebufferGui {
                     width: parts[0],
                     height: parts[1],
                     bpp: 32,
+                    line_length: parts[0].saturating_mul(4),
                 };
             }
         }
@@ -1168,6 +1626,7 @@ impl FramebufferGui {
             width: 1920,
             height: 1080,
             bpp: 32,
+            line_length: 1920 * 4,
         }
     }
 
@@ -1176,12 +1635,16 @@ impl FramebufferGui {
     }
 
     fn fill_rect(&mut self, x: u32, y: u32, w: u32, h: u32, color: u32) {
-        let max_x = (x + w).min(self.res.width);
-        let max_y = (y + h).min(self.res.height);
+        let max_x = x.saturating_add(w).min(self.res.width);
+        let max_y = y.saturating_add(h).min(self.res.height);
         for row in y..max_y {
-            let start = (row * self.res.width + x) as usize;
-            let end = (row * self.res.width + max_x) as usize;
-            if end <= self.backbuffer.len() {
+            let start = (row as usize)
+                .saturating_mul(self.res.width as usize)
+                .saturating_add(x as usize);
+            let end = (row as usize)
+                .saturating_mul(self.res.width as usize)
+                .saturating_add(max_x as usize);
+            if start <= end && end <= self.backbuffer.len() {
                 self.backbuffer[start..end].fill(color);
             }
         }
@@ -1189,74 +1652,310 @@ impl FramebufferGui {
 
     fn stroke_rect(&mut self, x: u32, y: u32, w: u32, h: u32, color: u32) {
         self.fill_rect(x, y, w, 1, color);
-        self.fill_rect(x, y + h.saturating_sub(1), w, 1, color);
+        self.fill_rect(x, y.saturating_add(h.saturating_sub(1)), w, 1, color);
         self.fill_rect(x, y, 1, h, color);
-        self.fill_rect(x + w.saturating_sub(1), y, 1, h, color);
+        self.fill_rect(x.saturating_add(w.saturating_sub(1)), y, 1, h, color);
+    }
+
+    fn draw_text(&mut self, x: u32, y: u32, text: &str, scale: u32, color: u32) {
+        let mut cursor_x = x;
+        let step = 6u32.saturating_mul(scale);
+        for ch in text.chars() {
+            let glyph = glyph_5x7(ch);
+            for (row_idx, &bits) in glyph.iter().enumerate() {
+                for col_idx in 0..5u32 {
+                    if (bits >> (4 - col_idx)) & 1 == 1 {
+                        self.fill_rect(
+                            cursor_x.saturating_add(col_idx.saturating_mul(scale)),
+                            y.saturating_add((row_idx as u32).saturating_mul(scale)),
+                            scale,
+                            scale,
+                            color,
+                        );
+                    }
+                }
+            }
+            cursor_x = cursor_x.saturating_add(step);
+        }
     }
 
     fn flush(&mut self) {
         let _ = self.fb_file.seek(SeekFrom::Start(0));
-        let bytes = unsafe {
-            std::slice::from_raw_parts(
-                self.backbuffer.as_ptr() as *const u8,
-                self.backbuffer.len() * std::mem::size_of::<u32>(),
-            )
-        };
-        let _ = self.fb_file.write_all(bytes);
+        let w = self.res.width as usize;
+        let h = self.res.height as usize;
+        let stride = self.res.line_length as usize;
+
+        if self.res.bpp == 32 && stride == w * 4 {
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    self.backbuffer.as_ptr() as *const u8,
+                    self.backbuffer.len() * std::mem::size_of::<u32>(),
+                )
+            };
+            let _ = self.fb_file.write_all(bytes);
+            return;
+        }
+
+        // Stride-aware and BPP-safe row conversion (32bpp padded, 24bpp, or 16bpp RGB565)
+        let mut out = vec![0u8; stride.saturating_mul(h)];
+        for row in 0..h {
+            let row_off = row * stride;
+            for col in 0..w {
+                let px = self.backbuffer[row * w + col];
+                let r = ((px >> 16) & 0xFF) as u8;
+                let g = ((px >> 8) & 0xFF) as u8;
+                let b = (px & 0xFF) as u8;
+                match self.res.bpp {
+                    16 => {
+                        let off = row_off + col * 2;
+                        if off + 1 < out.len() {
+                            let rgb565: u16 =
+                                (((r as u16) >> 3) << 11) | (((g as u16) >> 2) << 5) | ((b as u16) >> 3);
+                            let le = rgb565.to_le_bytes();
+                            out[off] = le[0];
+                            out[off + 1] = le[1];
+                        }
+                    }
+                    24 => {
+                        let off = row_off + col * 3;
+                        if off + 2 < out.len() {
+                            out[off] = b;
+                            out[off + 1] = g;
+                            out[off + 2] = r;
+                        }
+                    }
+                    _ => {
+                        let off = row_off + col * 4;
+                        if off + 3 < out.len() {
+                            out[off] = b;
+                            out[off + 1] = g;
+                            out[off + 2] = r;
+                            out[off + 3] = 0;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = self.fb_file.write_all(&out);
+    }
+
+    fn draw_boot_menu(&mut self, selected: usize, remaining_secs: u64) {
+        let card_w = (self.res.width * 48 / 100).clamp(480, 780).min(self.res.width.saturating_sub(32));
+        let card_h = 340u32.min(self.res.height.saturating_sub(32));
+        let cx = self.res.width.saturating_sub(card_w) / 2;
+        let cy = self.res.height.saturating_sub(card_h) / 2;
+
+        let entries = [
+            "1. RIKKI FAST PARALLEL BOOT",
+            "2. RIKKI + SYSTEMD COMPAT MODE",
+            "3. ENCRYPTED VAULT UNLOCK PROMPT",
+            "4. RECOVERY SHELL (NO SERVICES)",
+        ];
+
+        self.clear(BG_DARK_GREY);
+        self.fill_rect(cx, cy, card_w, card_h, CARD_GREY);
+        self.stroke_rect(cx, cy, card_w, card_h, BORDER_GREY);
+
+        self.draw_text(cx + 24, cy + 24, "RIKKI BOOT MANAGER", 2, TEXT_LIGHT);
+        let res_label = format!("{}X{} {}BPP", self.res.width, self.res.height, self.res.bpp);
+        self.draw_text(cx + 24, cy + 48, &res_label, 1, TEXT_MUTED);
+
+        for (idx, label) in entries.iter().enumerate() {
+            let row_y = cy + 78 + (idx as u32) * 50;
+            let is_sel = idx == selected;
+            let row_bg = if is_sel { ACCENT_COPPER } else { BG_DARK_GREY };
+            self.fill_rect(cx + 24, row_y, card_w.saturating_sub(48), 40, row_bg);
+            self.stroke_rect(cx + 24, row_y, card_w.saturating_sub(48), 40, BORDER_GREY);
+            self.draw_text(
+                cx + 38,
+                row_y + 13,
+                label,
+                2,
+                if is_sel { TEXT_LIGHT } else { TEXT_MUTED },
+            );
+        }
+
+        let footer = format!("AUTO BOOT IN {}S - KEYS 1-4 OR ENTER", remaining_secs);
+        self.draw_text(cx + 24, cy + card_h.saturating_sub(34), &footer, 1, TEXT_MUTED);
+        self.flush();
     }
 
     /// Stage 1: Graphical Boot Manager (scaled cleanly to detected screen resolution)
     pub fn run_boot_manager(&mut self, timeout: Duration) -> BootEntryChoice {
+        let choices = [
+            BootEntryChoice::StandardFastBoot,
+            BootEntryChoice::SystemdCompatMode,
+            BootEntryChoice::EncryptedVaultPrompt,
+            BootEntryChoice::RecoveryShell,
+        ];
+        let mut selected: usize = 0;
         let start = Instant::now();
-        let card_w = (self.res.width * 42 / 100).clamp(440, 760);
-        let card_h = (self.res.height * 38 / 100).clamp(280, 420);
-        let cx = (self.res.width - card_w) / 2;
-        let cy = (self.res.height - card_h) / 2;
+        let mut last_sec = u64::MAX;
 
-        self.clear(BG_DARK_GREY);
-        self.fill_rect(cx, cy, card_w, card_h, CARD_GREY);
-        self.stroke_rect(cx, cy, card_w, card_h, BORDER_GREY);
-        // Active default boot entry highlight
-        self.fill_rect(cx + 24, cy + 72, card_w - 48, 44, ACCENT_COPPER);
-        self.flush();
+        // Only wait interactively if stdin is a TTY; otherwise draw once and proceed immediately
+        let stdin_fd = std::io::stdin().as_raw_fd();
+        let is_tty = unsafe { libc::isatty(stdin_fd) == 1 };
+        self.draw_boot_menu(selected, timeout.as_secs());
+        if !is_tty || timeout.is_zero() {
+            return choices[selected];
+        }
 
-        // Wait up to timeout (non-blocking keyboard evdev hook runs here on target hardware)
-        let _ = start.elapsed().min(timeout);
-        BootEntryChoice::StandardFastBoot
+        while start.elapsed() < timeout {
+            let remaining = timeout.saturating_sub(start.elapsed()).as_secs();
+            if remaining != last_sec {
+                last_sec = remaining;
+                self.draw_boot_menu(selected, remaining);
+            }
+
+            let mut pfd = libc::pollfd {
+                fd: stdin_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut pfd, 1, 100) };
+            if ready > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                let mut buf = [0u8; 4];
+                if let Ok(n) = std::io::stdin().read(&mut buf) {
+                    if n > 0 {
+                        match buf[0] {
+                            0x0A | 0x0D => break,
+                            b'1' => {
+                                selected = 0;
+                                break;
+                            }
+                            b'2' => {
+                                selected = 1;
+                                break;
+                            }
+                            b'3' => {
+                                selected = 2;
+                                break;
+                            }
+                            b'4' => {
+                                selected = 3;
+                                break;
+                            }
+                            b'k' | b'K' => {
+                                selected = selected.saturating_sub(1);
+                                self.draw_boot_menu(selected, remaining);
+                            }
+                            b'j' | b'J' => {
+                                selected = (selected + 1).min(choices.len() - 1);
+                                self.draw_boot_menu(selected, remaining);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        choices[selected]
     }
 
     /// Stage 2: Dark Grey Graphical Boot Splash with Live Progress Bar
-    pub fn render_boot_splash(&mut self, progress: f32, _status_label: &str) {
-        let bar_w = (self.res.width * 30 / 100).clamp(320, 560);
-        let bar_h = 8;
-        let bx = (self.res.width - bar_w) / 2;
-        let by = (self.res.height / 2) + 28;
-        let filled = ((bar_w as f32) * progress.clamp(0.0, 1.0)) as u32;
+    pub fn render_boot_splash(&mut self, progress: f32, status_label: &str) {
+        let clamped = progress.clamp(0.0, 1.0);
+        let bar_w = (self.res.width * 34 / 100).clamp(320, 560).min(self.res.width.saturating_sub(48));
+        let bar_h = 10u32;
+        let bx = self.res.width.saturating_sub(bar_w) / 2;
+        let by = (self.res.height / 2).saturating_add(24);
+        let filled = ((bar_w as f32) * clamped) as u32;
 
         self.clear(BG_DARK_GREY);
-        // Centered minimalist wordmark emblem block
-        self.fill_rect((self.res.width - 72) / 2, by - 64, 72, 24, TEXT_LIGHT);
-        // Progress bar track & copper fill
+        self.draw_text(bx, by.saturating_sub(54), "RIKKI", 4, TEXT_LIGHT);
         self.fill_rect(bx, by, bar_w, bar_h, BAR_TRACK);
         self.fill_rect(bx, by, filled, bar_h, ACCENT_COPPER);
+
+        let pct = format!("{}% - {}", (clamped * 100.0) as u32, status_label.to_uppercase());
+        self.draw_text(bx, by.saturating_add(22), &pct, 1, TEXT_MUTED);
         self.flush();
     }
 
     /// Stage 3: Integrated Dark Grey Graphical Login Manager (rikkidm)
-    pub fn render_login_manager(&mut self, _default_user: &str, _session: &str) {
-        let card_w = (self.res.width * 28 / 100).clamp(340, 460);
-        let card_h = 300;
-        let cx = (self.res.width - card_w) / 2;
-        let cy = (self.res.height - card_h) / 2;
+    pub fn render_login_manager(&mut self, default_user: &str, session: &str) {
+        let card_w = (self.res.width * 30 / 100).clamp(360, 460).min(self.res.width.saturating_sub(32));
+        let card_h = 300u32.min(self.res.height.saturating_sub(32));
+        let cx = self.res.width.saturating_sub(card_w) / 2;
+        let cy = self.res.height.saturating_sub(card_h) / 2;
 
         self.clear(BG_DARK_GREY);
         self.fill_rect(cx, cy, card_w, card_h, CARD_GREY);
         self.stroke_rect(cx, cy, card_w, card_h, BORDER_GREY);
-        // Username & password input fields + primary sign-in bar
-        self.fill_rect(cx + 28, cy + 84, card_w - 56, 38, BG_DARK_GREY);
-        self.fill_rect(cx + 28, cy + 136, card_w - 56, 38, BG_DARK_GREY);
-        self.fill_rect(cx + 28, cy + 196, card_w - 56, 40, ACCENT_COPPER);
+
+        self.draw_text(cx + 28, cy + 28, "RIKKI LOGIN", 2, TEXT_LIGHT);
+        let session_label = format!("SESSION: {}", session.to_uppercase());
+        self.draw_text(cx + 28, cy + 52, &session_label, 1, TEXT_MUTED);
+
+        // Username field
+        self.fill_rect(cx + 28, cy + 84, card_w.saturating_sub(56), 38, BG_DARK_GREY);
+        self.stroke_rect(cx + 28, cy + 84, card_w.saturating_sub(56), 38, BORDER_GREY);
+        self.draw_text(cx + 40, cy + 96, &default_user.to_uppercase(), 2, TEXT_LIGHT);
+
+        // Password field
+        self.fill_rect(cx + 28, cy + 136, card_w.saturating_sub(56), 38, BG_DARK_GREY);
+        self.stroke_rect(cx + 28, cy + 136, card_w.saturating_sub(56), 38, BORDER_GREY);
+        self.draw_text(cx + 40, cy + 148, "********", 2, TEXT_MUTED);
+
+        // Primary Sign-In button
+        self.fill_rect(cx + 28, cy + 196, card_w.saturating_sub(56), 40, ACCENT_COPPER);
+        self.draw_text(cx + 40, cy + 209, "SIGN IN", 2, TEXT_LIGHT);
+
+        let res_footer = format!("DISPLAY {}X{}", self.res.width, self.res.height);
+        self.draw_text(cx + 28, cy + 260, &res_footer, 1, TEXT_MUTED);
         self.flush();
+    }
+}
+
+/// Compact 5x7 uppercase ASCII bitmap font for dependency-free /dev/fb0 rendering.
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
+        'D' => [0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100],
+        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
+        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100],
+        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
+        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+        'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
+        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
+        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+        'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
+        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
+        'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
+        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
+        '0' => [0b01110, 0b10011, 0b10101, 0b10101, 0b11001, 0b10001, 0b01110],
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
+        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        '6' => [0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110],
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110],
+        '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
+        ':' => [0b00000, 0b01100, 0b01100, 0b00000, 0b01100, 0b01100, 0b00000],
+        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+        '+' => [0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000],
+        '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
+        '%' => [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011],
+        '*' => [0b00000, 0b10101, 0b01110, 0b11111, 0b01110, 0b10101, 0b00000],
+        '(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
+        ')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
+        _ => [0; 7],
     }
 }
 RIKKI_FILE_EOF_8
@@ -1274,15 +1973,16 @@ use crate::config::{RestartPolicy, ServiceUnit};
 pub struct NotifyEvent {
     pub pid: Pid,
     pub ready: bool,
+    #[allow(dead_code)]
     pub status: Option<String>,
 }
 
 /// Initializes /run/systemd/system sentinel so sd_booted() returns true
 /// for systemd-aware services, dbus, NetworkManager, Docker, and Tailscale.
-pub fn init_systemd_compat_runtime() {
+pub fn init_systemd_compat_runtime(notify_socket_path: &str) {
     let _ = fs::create_dir_all("/run/systemd/system");
     let _ = fs::create_dir_all("/run/rikki");
-    std::env::set_var("NOTIFY_SOCKET", "/run/rikki/notify.sock");
+    std::env::set_var("NOTIFY_SOCKET", notify_socket_path);
 }
 
 /// Non-blocking Unix datagram server implementing systemd's sd_notify(3) protocol.
@@ -1292,10 +1992,14 @@ pub struct SdNotifyServer {
 
 impl SdNotifyServer {
     pub fn bind(path: &str) -> std::io::Result<Self> {
-        if Path::new(path).exists() {
-            let _ = fs::remove_file(path);
+        let p = Path::new(path);
+        if let Some(parent) = p.parent() {
+            let _ = fs::create_dir_all(parent);
         }
-        let socket = UnixDatagram::bind(path)?;
+        if p.exists() {
+            let _ = fs::remove_file(p);
+        }
+        let socket = UnixDatagram::bind(p)?;
         socket.set_nonblocking(true)?;
         Ok(Self { socket })
     }
@@ -1386,7 +2090,7 @@ pub fn parse_systemd_service(name: &str, raw: &str, path: &Path) -> Option<Servi
         let val = v.trim();
 
         match (section, key) {
-            ("Unit", "After") | ("Unit", "Requires") => {
+            ("Unit", "After") | ("Unit", "Requires") | ("Unit", "Wants") => {
                 for dep in val.split_whitespace() {
                     let mapped = map_systemd_dep(dep);
                     if !mapped.is_empty() && !after.contains(&mapped) {
@@ -1413,16 +2117,22 @@ pub fn parse_systemd_service(name: &str, raw: &str, path: &Path) -> Option<Servi
                 };
             }
             ("Service", "Environment") => {
-                let unquoted = val.trim_matches('"');
-                if let Some((ek, ev)) = unquoted.split_once('=') {
-                    env.insert(ek.to_string(), ev.to_string());
+                for token in val.split_whitespace() {
+                    let unquoted = token.trim_matches('"');
+                    if let Some((ek, ev)) = unquoted.split_once('=') {
+                        env.insert(ek.to_string(), ev.to_string());
+                    }
                 }
             }
             ("Service", "MemoryMax") => {
                 memory_max_mb = parse_memory_mb(val);
             }
             ("Service", "CPUQuota") => {
-                cpu_quota_pct = val.trim_end_matches('%').parse::<u32>().ok();
+                cpu_quota_pct = val
+                    .trim_end_matches('%')
+                    .parse::<f64>()
+                    .ok()
+                    .map(|v| v.round().max(1.0) as u32);
             }
             _ => {}
         }
@@ -1460,10 +2170,14 @@ fn map_systemd_dep(unit_name: &str) -> String {
 }
 
 fn parse_memory_mb(val: &str) -> Option<u64> {
-    if let Some(g) = val.strip_suffix('G') {
+    if let Some(t) = val.strip_suffix('T') {
+        t.parse::<u64>().ok().map(|n| n * 1024 * 1024)
+    } else if let Some(g) = val.strip_suffix('G') {
         g.parse::<u64>().ok().map(|n| n * 1024)
     } else if let Some(m) = val.strip_suffix('M') {
         m.parse::<u64>().ok()
+    } else if let Some(k) = val.strip_suffix('K') {
+        k.parse::<u64>().ok().map(|n| (n / 1024).max(1))
     } else {
         val.parse::<u64>().ok().map(|b| b / (1024 * 1024))
     }
@@ -1474,12 +2188,33 @@ cat <<'RIKKI_FILE_EOF_10' > "$OUT_DIR/src/bin/rikkictl.rs"
 use std::env;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
+use std::path::Path;
+
+use serde_json::json;
 
 const SOCKET_PATH: &str = "/run/rikki.sock";
+const FALLBACK_SOCKET_PATH: &str = "/tmp/rikki.sock";
 
-fn send_command(json_cmd: &str, stream_forever: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let mut stream = UnixStream::connect(SOCKET_PATH)?;
-    writeln!(stream, "{json_cmd}")?;
+fn resolve_socket_path() -> String {
+    if let Ok(path) = env::var("RIKKI_SOCKET") {
+        return path;
+    }
+    if Path::new(SOCKET_PATH).exists() {
+        SOCKET_PATH.to_string()
+    } else if Path::new(FALLBACK_SOCKET_PATH).exists() {
+        FALLBACK_SOCKET_PATH.to_string()
+    } else {
+        SOCKET_PATH.to_string()
+    }
+}
+
+fn send_command(
+    payload: serde_json::Value,
+    stream_forever: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let sock_path = resolve_socket_path();
+    let mut stream = UnixStream::connect(&sock_path)?;
+    writeln!(stream, "{}", payload)?;
 
     let reader = BufReader::new(stream);
     for line in reader.lines() {
@@ -1504,32 +2239,44 @@ fn main() {
         .unwrap_or(false);
 
     if args.len() < 2 {
-        let bin = if invoked_as_systemctl { "systemctl (rikki shim)" } else { "rikkictl" };
-        eprintln!("Usage: {bin} <status|top|start|stop|restart|is-active|daemon-reload|unlock> [unit]");
+        let bin = if invoked_as_systemctl {
+            "systemctl (rikki shim)"
+        } else {
+            "rikkictl"
+        };
+        eprintln!(
+            "Usage: {bin} <status|top|start|stop|restart|is-active|daemon-reload|unlock> [unit]"
+        );
         std::process::exit(1);
     }
 
     let result = match args[1].as_str() {
-        "status" | "is-active" => send_command(r#"{"cmd":"status"}"#, false),
+        "status" | "is-active" => send_command(json!({ "cmd": "status" }), false),
         "daemon-reload" => {
             println!("[rikki] reloaded /etc/rikki/services and /etc/systemd/system");
             Ok(())
         }
-        "top" => send_command(r#"{"cmd":"subscribe"}"#, true),
-        "start" if args.len() >= 3 => {
-            send_command(&format!(r#"{{"cmd":"start","service":"{}"}}"#, normalize_unit(&args[2])), false)
-        }
-        "stop" if args.len() >= 3 => {
-            send_command(&format!(r#"{{"cmd":"stop","service":"{}"}}"#, normalize_unit(&args[2])), false)
-        }
-        "restart" if args.len() >= 3 => {
-            send_command(&format!(r#"{{"cmd":"restart","service":"{}"}}"#, normalize_unit(&args[2])), false)
-        }
-        "unlock" if args.len() >= 3 => {
-            send_command(&format!(r#"{{"cmd":"unlock","passphrase":"{}"}}"#, args[2]), false)
-        }
+        "top" => send_command(json!({ "cmd": "subscribe" }), true),
+        "start" if args.len() >= 3 => send_command(
+            json!({ "cmd": "start", "service": normalize_unit(&args[2]) }),
+            false,
+        ),
+        "stop" if args.len() >= 3 => send_command(
+            json!({ "cmd": "stop", "service": normalize_unit(&args[2]) }),
+            false,
+        ),
+        "restart" if args.len() >= 3 => send_command(
+            json!({ "cmd": "restart", "service": normalize_unit(&args[2]) }),
+            false,
+        ),
+        "unlock" if args.len() >= 3 => send_command(
+            json!({ "cmd": "unlock", "passphrase": args[2] }),
+            false,
+        ),
         _ => {
-            eprintln!("Unknown command. Supported: status, top, start, stop, restart, is-active, daemon-reload, unlock");
+            eprintln!(
+                "Unknown command or missing argument. Supported: status, top, start, stop, restart, is-active, daemon-reload, unlock"
+            );
             std::process::exit(1);
         }
     };
@@ -1550,21 +2297,21 @@ A lightweight Linux PID 1 init system written in Rust, designed for sub-150ms us
 
 - **Fast Parallel Boot**: Services are parsed into a topological DAG using Kahn's algorithm and scheduled by critical-path depth so deep dependency chains launch first across available CPU cores.
 - **Simple TOML Units**: Replace multi-section INI files with 4–10 line TOML manifests stored in `/etc/rikki/services/`.
-- **All-in-One Dark Grey Graphical Boot & Login**: Built-in `/dev/fb0` framebuffer renderer auto-detects native screen resolution (`FBIOGET_VSCREENINFO`), draws the boot manager, live loading bar splash, and graphical login manager (`rikkidm`) with zero Xorg/Wayland boot dependencies.
+- **All-in-One Dark Grey Graphical Boot & Login**: Built-in `/dev/fb0` framebuffer renderer auto-detects native screen resolution and row stride (`FBIOGET_VSCREENINFO` / `FBIOGET_FSCREENINFO`), draws the boot manager, live loading bar splash, and graphical login manager (`rikkidm`) with zero Xorg/Wayland boot dependencies.
 - **systemd Service Compatibility**: Creates `/run/systemd/system`, implements `sd_notify` (`NOTIFY_SOCKET`), loads legacy `.service` INI units from `/etc/systemd/system/`, and provides a `systemctl` symlink shim via `rikkictl`.
-- **Service Encryption (`.toml.enc`)**: Units and environment secrets are sealed with ChaCha20-Poly1305 AEAD and Argon2id key derivation (`RKKENC01` envelope). Decrypted secrets are staged into RAM via `memfd_create` and wiped with `zeroize`.
+- **Service Encryption (`.toml.enc`)**: Units and environment secrets are sealed in `RKKENC01` envelopes (supporting both native Argon2id + ChaCha20-Poly1305 and WebCrypto PBKDF2-SHA256 + AES-256-GCM PEM envelopes). Decrypted secrets are wiped with `zeroize`.
 - **Real-Time Monitoring**: Samples `/proc/[pid]/stat`, `/proc/[pid]/statm`, and cgroup v2 stats and streams NDJSON telemetry frames over `/run/rikki.sock`.
 
-## Building a Static PID 1 Binary
+## Building Binaries
 
 ```bash
+# Native host target
+cargo build --release
+
+# Or static musl PID 1 binary (requires musl-tools)
 rustup target add x86_64-unknown-linux-musl
 cargo build --release --target x86_64-unknown-linux-musl
 ```
-
-The resulting static binaries live at:
-- `target/x86_64-unknown-linux-musl/release/rikki` (install as `/sbin/init`)
-- `target/x86_64-unknown-linux-musl/release/rikkictl` (install as `/usr/local/bin/rikkictl`)
 
 ## Testing in QEMU
 
@@ -1572,8 +2319,7 @@ The resulting static binaries live at:
 qemu-system-x86_64 \
   -kernel /boot/vmlinuz \
   -initrd ./initramfs.cpio.gz \
-  -append "console=ttyS0 init=/sbin/rikki quiet" \
-  -nographic
+  -append "console=ttyS0 init=/sbin/rikki fbcon=nodefer quiet"
 ```
 
 ## Example Service Unit (`/etc/rikki/services/sshd.toml`)
@@ -1721,9 +2467,22 @@ RIKKI_FILE_EOF_20
 
 echo "[rikki] Source tree ready at $OUT_DIR"
 
-BIN_DIR="$OUT_DIR/target/release"
+if [[ "$BUILD_TARGET" != "native" ]]; then
+  BIN_DIR="$OUT_DIR/target/$BUILD_TARGET/release"
+else
+  BIN_DIR="$OUT_DIR/target/release"
+fi
 
 if [[ "$DO_BUILD" == "1" ]]; then
+  if ! command -v cargo >/dev/null 2>&1; then
+    for cargo_bin in "$HOME/.cargo/bin" "/home/${SUDO_USER:-}/.cargo/bin" "/root/.cargo/bin"; do
+      if [[ -x "$cargo_bin/cargo" ]]; then
+        export PATH="$cargo_bin:$PATH"
+        break
+      fi
+    done
+  fi
+
   if ! command -v cargo >/dev/null 2>&1; then
     echo "[rikki] cargo not found. Install Rust via https://rustup.rs and re-run with --build." >&2
     exit 1
@@ -1735,12 +2494,13 @@ if [[ "$DO_BUILD" == "1" ]]; then
       rustup target add "$BUILD_TARGET" >/dev/null 2>&1 || true
     fi
     echo "[rikki] Building static release binaries for $BUILD_TARGET..."
-    cargo build --manifest-path "$OUT_DIR/Cargo.toml" --release --target "$BUILD_TARGET"
-    BIN_DIR="$OUT_DIR/target/$BUILD_TARGET/release"
+    if ! cargo build --manifest-path "$OUT_DIR/Cargo.toml" --release --target "$BUILD_TARGET"; then
+      echo "[rikki] hint: static musl builds may need musl-tools, or re-run with --target native." >&2
+      exit 1
+    fi
   else
     echo "[rikki] Building native release binaries..."
     cargo build --manifest-path "$OUT_DIR/Cargo.toml" --release
-    BIN_DIR="$OUT_DIR/target/release"
   fi
 
   echo "[rikki] Compiled binaries:"
